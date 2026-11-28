@@ -199,6 +199,32 @@ TV_RENAME_FORMAT='{{title}}{% if year %} ({{year}}){% endif %}/Season {{(season|
 默认模板会带 `{tmdbid=291507}` 后缀和一串 `1080p.Netflix.WEB-DL.H264.Atmos DDP 5.1`，
 Emby 会把整串当剧名显示。改完要重启 MoviePilot 才生效。
 
+### v1.1.10：电影直接放一级目录时拿文件名当目录名
+
+MoviePilot 按规范整理出的电影是 `片名 (年) {tmdbid=xxx}/片名.英文名...mp4`——
+视频**直接放在一级目录里**。此时生成的 strm 却落进了一个用文件名命名的目录：
+
+```
+/media/每日更新/电影/另一个妈妈.Other Mommy.2026.WEBRip.1080p.x264.AAC 5.1/
+    另一个妈妈.Other Mommy.2026.WEBRip.1080p.x264.AAC 5.1.strm
+```
+
+Emby 会把它当成另一部电影，而真正的 `另一个妈妈 (2026) {tmdbid=1400837}` 反而没有条目。
+
+根因在 movie 分支取目录名的判断：
+
+```python
+folder = rel.split(os.sep)[0] if os.sep in rel else clean(os.path.splitext(name)[0])
+```
+
+`rel` 是相对映射根的路径。老结构里电影都在 `片名/release 子目录/视频.mkv`，
+`rel` 含 `os.sep`，取第一段没问题；但整理后的规范结构只有一级目录，`rel` 里没有分隔符，
+就错误地退回用**文件名**当目录名。改成 `if rel` 即可——只有文件真落在映射根目录下
+（`rel` 为空）才用文件名。电视剧分支不受影响。
+
+> 这个 bug 会让**每一部自动整理出来的电影**都中招，是全自动链路的最后一个卡点。
+> 配套单测覆盖「一级目录直放 / 二级 release 目录 / 根目录直放 / 电视剧」四种情形。
+
 ### v1.1.9：规范命名后 strm 文件名重复
 
 用 MoviePilot 把源文件整理成 `青春共体 - S01E01.mkv` 之后，生成的 strm 变成了

@@ -325,7 +325,10 @@ def process(cfg, mapping, root):
 
     for rel, name, full in walk(src):
         if dtype == "movie":
-            folder = rel.split(os.sep)[0] if os.sep in rel else clean(os.path.splitext(name)[0])
+            # 文件直接放在一级电影目录里时 rel 只有一段、不含分隔符，此时仍应
+            # 取一级目录名（MoviePilot 整理后的规范结构正是「片名 (年) {tmdbid=}/片名.mp4」）。
+            # 只有文件真的落在映射根目录下（rel 为空）才退回用文件名当目录名。
+            folder = rel.split(os.sep)[0] if rel else clean(os.path.splitext(name)[0])
             md = os.path.join(out, folder)
             os.makedirs(md, exist_ok=True)
             sp = os.path.join(md, safe_filename(clean(os.path.splitext(name)[0]) + ".strm"))
