@@ -395,3 +395,14 @@ git clone https://github.com/junboss1013/strm-gen-docker.git
 cd strm-gen-docker
 docker build -t strm-gen:local .
 ```
+
+## 配套工具包（同一仓库）
+
+| 目录 | 作用 |
+|---|---|
+| [`mp-autoorganize/`](mp-autoorganize/README.md) | 115 转存后全自动识别、按电影/电视剧规范重命名、触发 strm 刷新，使 Emby 自动入库刮削 |
+| [`strm-conventions/`](strm-conventions/README.md) | 存量整理工具、MoviePilot 配置恢复、strm 全量重建 |
+
+两个工具包都只提供脱敏的 `config.example.json`。真实 `config.json` / `secrets.env`
+含明文凭证，已被 `.gitignore` 忽略，部署时按各自 README 的「首次部署」小节生成，
+不要提交到仓库。

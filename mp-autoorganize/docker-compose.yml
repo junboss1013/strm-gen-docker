@@ -1,0 +1,28 @@
+# mp-autoorganize —— 115 转存影视全自动整理
+#
+# 部署：
+#   docker compose up -d
+# 日志：
+#   docker logs -f mp-autoorganize      # 也可看 /app/logs/organizer.log
+# 手动跑一轮（不重启容器）：
+#   docker exec mp-autoorganize python3 /app/organizer.py run --once
+#
+# 说明：
+#   - network_mode: host —— 直接访问宿主机 127.0.0.1:3000 的 MoviePilot
+#     和 127.0.0.1:5679 的 strm-gen webhook，不用配端口映射
+#   - 只用标准库，python:3.11-alpine 即可，无需构建镜像
+#   - 配置改完 `docker restart mp-autoorganize` 生效
+
+services:
+  mp-autoorganize:
+    container_name: mp-autoorganize
+    image: python:3.11-alpine
+    network_mode: host
+    restart: unless-stopped
+    working_dir: /app
+    environment:
+      TZ: Asia/Shanghai
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - /vol1/1000/docker/moviepilot/mp-autoorganize:/app
+    command: ["python3", "-u", "/app/organizer.py", "run", "--daemon"]

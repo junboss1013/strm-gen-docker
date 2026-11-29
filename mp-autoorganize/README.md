@@ -1,0 +1,213 @@
+# mp-autoorganize —— 115 转存影视全自动整理
+
+一条链把「115 里刚转存进来的东西」变成「Emby 里能看、有海报、有简介的条目」。
+
+```
+115 /最近接收、/转存          ← 转存落点（inbox，strm-gen 不扫这里）
+        │  组织器每 2 分钟扫一次
+        ▼
+MoviePilot 识别               ← 判电影还是电视剧，查 TMDB
+        │
+        ▼
+按规范改名并 move
+        ├─ /影视库/电影/片名 (年) {tmdbid}/片名.英文名.年.来源.分辨率.mp4
+        └─ /影视库/电视剧/剧名 (年)/Season NN/剧名 - SxxEyy.mkv
+        │
+        ▼
+POST strm-gen /refresh        ← 触发增量同步，生成 strm
+        │
+        ▼
+Emby 扫库 + 刮削              ← 海报、简介、演员、字幕
+```
+
+整理只做**网盘内 move**，115 服务端完成，秒级，不下载不占额外空间。
+
+---
+
+## 一、为什么这样设计
+
+**1. 只动 inbox，不动媒体库。**
+媒体库里的路径一变，strm-gen 下一轮就会认为「旧文件全没了」，撞上 `PRUNE_MAX_PERCENT=50%` 安全阀，结果是新旧两套 strm 并存（8 集的剧变 16 个文件）。而 inbox 不在 strm-gen 的 MAPPINGS 里，搬出去只会产生「新增」，永远不会被判「删除」。
+
+**2. 两跳确认，不抢跑。**
+文件第一次出现只记快照；下一轮大小和修改时间都没变、且静置超过 `settle_seconds`，才动手。避免整理到转存到一半的文件。
+
+**3. 只交明确文件，不交整个目录。**
+MoviePilot 整理目录时会把 `Subs/ita.srt`、`Subs/fin.srt` 当成独立电影去识别，产出 `Ita (2024)`、`Fin. (2026)` 这种幽灵条目，甚至跨电影目录搬文件。所以组织器先自己列出「视频 + 与视频同名的字幕」，用 `fileitems` 列表提交，Subs 目录不进去。
+
+**4. 识别必须收敛。**
+预览结果如果落到两个以上媒体目录，直接拒绝，进待处理。宁可不整理，也不搬错。
+
+**5. 识别失败不动文件。**
+短剧、网大、自压资源在 TMDB 上可能没有条目。这类留在原地进 pending，隔 1h / 6h / 24h / 7d 重试，不会硬猜名字。
+
+---
+
+## 二、部署
+
+```bash
+cd /vol1/1000/docker/moviepilot/mp-autoorganize
+chmod 600 config.json
+docker compose up -d
+docker logs -f mp-autoorganize
+```
+
+容器用 `python:3.11-alpine`，只跑标准库，不用构建镜像。`network_mode: host`，直接访问 `127.0.0.1:3000`（MoviePilot）和 `127.0.0.1:5679`（strm-gen webhook）。
+
+**当前已全自动启用**：`config.json` 里 `"apply": true`，容器 `restart: unless-stopped`，
+开机自启、每 2 分钟扫一次 inbox，识别成功即真搬、真刷 strm。
+
+需要临时回到「只预览不动文件」时，把 `apply` 改回 `false` 后
+`docker restart mp-autoorganize`；也可以随时看计划与历史：
+
+```bash
+docker exec mp-autoorganize python3 /app/organizer.py preview
+docker exec mp-autoorganize python3 /app/organizer.py status
+```
+
+---
+
+## 三、命令
+
+| 命令 | 作用 |
+|---|---|
+| `organizer.py scan` | 只列 inbox 里的候选，不识别 |
+| `organizer.py preview` | 走识别，打印计划，不移动 |
+| `organizer.py run --once` | 跑一轮（是否真动由 `apply` 决定） |
+| `organizer.py run --once --yes` | 本轮强制真动 |
+| `organizer.py run --once --only "名字"` | 只处理指定条目 |
+| `organizer.py daemon` | 常驻（容器默认就是这个） |
+| `organizer.py adopt "/影视库/电影/某片 (2026)"` | 治理存量：整理指定路径，默认只预览，加 `--yes` 真动 |
+| `organizer.py status` | 看历史、待处理、统计 |
+
+---
+
+## 四、配置
+
+**首次部署**：仓库里只有脱敏的 `config.example.json`。先复制再填真实值：
+
+```bash
+cp config.example.json config.json
+chmod 600 config.json
+# 填入 MoviePilot 账号密码、strm-gen webhook token
+```
+
+`config.json` 已被 `.gitignore` 忽略，不会提交。示例里 `apply` 为 `false`（只预览），
+确认识别结果没问题后再改成 `true`。
+
+```json
+{
+  "moviepilot": { "api": "http://127.0.0.1:3000/api/v1", "username": "...", "password": "..." },
+  "storage": "u115",
+  "target_storage": "u115",
+  "inbox": ["/最近接收", "/转存"],
+  "settle_seconds": 180,
+  "min_size_mb": 30,
+  "scan_depth": 2,
+  "max_items_per_tick": 3,
+  "tick_seconds": 120,
+  "apply": true,
+  "strm_webhook": { "url": "http://127.0.0.1:5679/refresh", "token": "..." }
+}
+```
+
+| 项 | 说明 |
+|---|---|
+| `inbox` | 转存落点。`/最近接收` 是 115 默认收件箱，`/转存` 是手动投放区 |
+| `settle_seconds` | 静置多久才动手，默认 180 秒 |
+| `min_size_mb` | 小于这个体积的文件忽略，挡样片和花絮 |
+| `max_items_per_tick` | 每轮最多处理几个，防止一次涌入打满 MoviePilot |
+| `tick_seconds` | 扫描间隔 |
+| `apply` | 总开关。`true` 真搬，`false` 只预览（当前为 `true`） |
+
+---
+
+## 五、踩过的坑
+
+**1. 电影模板里的 `{tmdbid=...}` 是有用的**
+目录名带 tmdbid，Emby 能精确匹配，不用靠文件名猜。别为了好看删掉。
+
+**2. `Subs/` 目录是雷**
+见「为什么这样设计」第 3 条。这是实测踩出来的：一个 YTS 电影被识别成 6 个文件，其中 4 个是 ita/fin/dan/eng 字幕，被搬去 4 个不同的「电影」目录。
+
+**3. 整理完源目录不一定消失**
+MoviePilot 只搬选中的文件，`.txt`、`.jpg`、`Subs/` 会留在原地。组织器会清掉「只剩 txt/jpg」的空壳；**带字幕的壳故意保留**，宁可堆一点也不误删。
+
+**4. 识别失败是常态，不是故障**
+短剧、网大、自压资源 TMDB 上查不到。`status` 里能看到原因，处置办法见下节。
+
+**5. MoviePilot 的 token 会过期**
+组织器遇到 401 自动重新登录，不用管。
+
+**6. `adopt` 会触发 PRUNE**
+治理媒体库里已有目录时，旧路径消失会让 strm-gen 判删除。单部占比低于 50% 时它会正常删旧建新；如果你一次 `adopt` 掉半个库，会被安全阀跳过，然后新旧并存。**治理存量要一部一部来。**
+
+---
+
+## 六、识别失败怎么办
+
+`organizer.py status` 会列出 pending，带失败原因和下次重试时间。
+
+三种处置：
+
+1. **改文件名再转存**：把 `古玩局中局＆骨中骨.S1E1.mp4` 改成 `剧名.S01E01.mp4`，尽量贴近 TMDB 的正式中文名或英文名。
+2. **在 MoviePilot 里加识别词**：设定 → 识别词，把「＆」这类符号映射成空格。
+3. **人工放进去**：MoviePilot 后台「手动整理」里选这个文件，手动指定 TMDB ID。
+
+失败条目不会被删除，也不会被搬走。
+
+---
+
+## 七、和 strm-conventions 的关系
+
+| 目录 | 负责 |
+|---|---|
+| `strm-conventions/` | 存量治理工具：`organize115.py`（批量整理已有剧）、`rebuild_strm.sh`（整理后重建 strm）、`restore_config.py`（恢复目录配置与模板） |
+| `mp-autoorganize/` | 增量自动化：盯着 inbox，新东西进来就整理、刷 strm、让 Emby 刮削 |
+
+两者共用同一套 MoviePilot 目录配置和命名模板。目录配置在 postgres 的 `systemconfig.Directories`，模板在 `config/app.env`，容器重建都不丢。
+
+---
+
+## 八、上线状态（2026-11-29）
+
+**已全自动运行**，四段链路各自的职责与现状：
+
+| 环节 | 谁做 | 触发方式 | 状态 |
+|---|---|---|---|
+| ① 115 转存落 inbox | 115 / MoviePilot 原生 | 转存动作 | 已有 |
+| ② 扫描 → 识别 → 按电影/电视剧规范改名并 move | `mp-autoorganize` 常驻容器 | 每 120s 扫 `/最近接收`、`/转存` | **已启用** `apply=true` |
+| ③ 生成 strm | strm-gen 1.1.10 | 整理完成 POST `/refresh`（另有每 2h cron 兜底） | **已启用** |
+| ④ Emby 入库 + 刮削 | strm-gen 触发 Emby 扫库 | 同步结束自动 SCAN（另有每 3h cron 兜底） | **已启用** |
+
+**上线前修掉的最后一个卡点**：strm-gen 1.1.9 及以前，movie 分支用
+`os.sep in rel` 判断目录层级。MoviePilot 整理后的规范结构是
+`片名 (年) {tmdbid=xxx}/片名.mp4`——视频直接放一级目录，`rel` 里没有分隔符，
+于是 strm 被写进「用文件名命名」的错误目录，Emby 里多出一个假电影、真电影反而没条目。
+1.1.10 改成 `if rel`，覆盖「一级目录直放 / 二级 release 目录 / 根目录直放 / 电视剧」四种情形的单测全过。
+
+**端到端实测记录**：
+
+- MoviePilot 整理《另一个妈妈 (2026)》→ 生成 `另一个妈妈 (2026) {tmdbid=1400837}/另一个妈妈.Other Mommy...mp4`
+- strm-gen 1.1.10 生成 `/media/每日更新/电影/另一个妈妈 (2026) {tmdbid=1400837}/...strm`
+- Emby 新条目 `Id=5171043`，`ProviderIds={Tmdb:1400837, Imdb:tt36586020}`，`ImageTags=[Primary, Logo]`
+- 顺带清掉历史遗留的 573 个失效 strm（560 个 Emby 垃圾条目），备份在
+  `/vol1/1000/docker/strm-gen/bak-1110/`，可回滚
+- PRUNE 安全阀恢复为 `PRUNE_MAX_PERCENT=50`
+- 常驻容器实测：`05:54` 首轮只记快照，`05:56` 第二轮自动调 MoviePilot 识别；
+  inbox 里的 `古玩局中局＆骗中骗.S1E1.mp4` 因 TMDB 无匹配，按设计进 pending 冷置、
+  文件未被误搬。想验证成功分支，转存一个命名规范的新剧进 `/最近接收` 即可，
+  之后 `docker logs -f mp-autoorganize` 能看到「识别 → 改名 → 触发 strm 刷新」全流程
+
+**遗留（不影响链路）**：
+
+1. Emby 的 `115/电影` 库里还留有 1 条同名旧条目（`Id=5167814`），路径指向
+   `/media/115/电影/另一个妈妈 (2026)/...`，无 ProviderIds、无海报。它是更早以前的
+   手工/旧库残留，不属于本链路管理的 `电影/每日更新` 库。要清可在 Emby 网页里删，或：
+   `curl -X DELETE 'http://127.0.0.1:2345/Items/5167814?api_key=<KEY>'`
+2. inbox 里有一个 `古玩局中局＆骗中骗.S1E1.mp4`（片名带 `＆`、TMDB 查不到），
+   会自动进 pending 并按 1h / 6h / 24h / 7d 退避重试，不会被删也不会被搬错。
+   处置办法见第六节。
+
+**回退到半自动**：`config.json` 把 `apply` 改回 `false`，`docker restart mp-autoorganize`。
+容器会继续扫描、继续识别，只是不动文件。

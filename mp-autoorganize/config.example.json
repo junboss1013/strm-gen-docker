@@ -1,0 +1,29 @@
+{
+  "moviepilot": {
+    "api": "http://127.0.0.1:3000/api/v1",
+    "username": "<MoviePilot 用户名>",
+    "password": "<MoviePilot 密码>"
+  },
+  "storage": "u115",
+  "target_storage": "u115",
+  "inbox": [
+    "/最近接收",
+    "/转存"
+  ],
+  "libraries": {
+    "movie": "/影视库/电影",
+    "tv": "/影视库/电视剧"
+  },
+  "settle_seconds": 180,
+  "min_size_mb": 30,
+  "scan_depth": 2,
+  "max_items_per_tick": 3,
+  "tick_seconds": 120,
+  "preview_timeout": 420,
+  "apply_timeout": 2400,
+  "apply": false,
+  "strm_webhook": {
+    "url": "http://127.0.0.1:5679/refresh",
+    "token": "<strm-gen webhook token>"
+  }
+}

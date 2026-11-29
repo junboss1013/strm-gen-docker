@@ -1,0 +1,10 @@
+{
+  "api": "http://127.0.0.1:3000",
+  "username": "<MoviePilot 用户名>",
+  "password": "<MoviePilot 密码>",
+  "storage": "u115",
+  "root": "/影视库/电视剧",
+  "transfer_type": "move",
+  "scrape": false,
+  "target_storage": "u115"
+}

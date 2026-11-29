@@ -3,3 +3,14 @@ __pycache__/
 strmgen-out/
 out/
 .env
+
+# 本地凭证：仓库只提交 config.example.json，真实配置留在 NAS
+mp-autoorganize/config.json
+strm-conventions/config.json
+mp-autoorganize/secrets.env
+strm-conventions/secrets.env
+
+# 运行时产物
+mp-autoorganize/state/
+mp-autoorganize/logs/
+*.log
