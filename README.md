@@ -456,3 +456,13 @@ docker build -t strm-gen:local .
 仍在继续搬。整理器因此按 `apply_batch_size=10` 分批提交，并最终以「115 上目标文件
 是否真的落盘」为唯一事实来源，不盲信 HTTP 响应。详见
 [`mp-autoorganize/README.md`](mp-autoorganize/README.md) 设计原则第 7 条。
+
+**实测结论（2026-11-29，156 集合集）**：115 从 `/影视库/电影/瓢虫少女 第一季 ...`
+收敛到 `/影视库/电视剧/奇迹少女 (2015) {tmdbid=65334}/Season 01~06`（156/156）；
+strm-gen 1.1.11 生成 156 个干净 strm；Emby 识别为 1 个 Series（`Tmdb:65334`）+ 156 个
+Episode，电影库 156 个假 Movie 清零。逐环节证据见
+[`mp-autoorganize/README.md`](mp-autoorganize/README.md) 第八节。
+
+> 注：该 Emby「每日更新」库为**纯 nfo 驱动、无在线抓取器**，且 NAS 直连 TMDB 不通，
+> 所以海报/简介/真实集名暂未落地；TMDB 身份已固化进路径，不会刮错片。完整诊断与
+> 两条后续方案见 mp-autoorganize README 的「刮削图文为什么没落地」。

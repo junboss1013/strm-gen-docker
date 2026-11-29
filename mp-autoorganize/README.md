@@ -208,8 +208,8 @@ MoviePilot 前面的 nginx 默认 600 秒读超时。大合集真实 move 超过
 | 环节 | 谁做 | 触发方式 | 状态 |
 |---|---|---|---|
 | ① 115 转存落 inbox | 115 / MoviePilot 原生 | 转存动作 | 已有 |
-| ② 扫描 → 识别 → 按电影/电视剧规范改名并 move | `mp-autoorganize` 常驻容器 | 每 120s 扫 `/最近接收`、`/转存` | **已启用** `apply=true` |
-| ③ 生成 strm | strm-gen 1.1.10 | 整理完成 POST `/refresh`（另有每 2h cron 兜底） | **已启用** |
+| ② 扫描 → 识别 → 按电影/电视剧规范改名并 move | `mp-autoorganize` 常驻容器 | 每 120s 扫 `/最近接收`、`/转存`，并巡检两个媒体库一级目录 | **已启用** `apply=true` |
+| ③ 生成 strm | strm-gen 1.1.11 | 整理完成 POST `/refresh`（另有每 2h cron 兜底） | **已启用** |
 | ④ Emby 入库 + 刮削 | strm-gen 触发 Emby 扫库 | 同步结束自动 SCAN（另有每 3h cron 兜底） | **已启用** |
 
 **上线前修掉的最后一个卡点**：strm-gen 1.1.9 及以前，movie 分支用
@@ -230,6 +230,50 @@ MoviePilot 前面的 nginx 默认 600 秒读超时。大合集真实 move 超过
   inbox 里的 `古玩局中局＆骗中骗.S1E1.mp4` 因 TMDB 无匹配，按设计进 pending 冷置、
   文件未被误搬。想验证成功分支，转存一个命名规范的新剧进 `/最近接收` 即可，
   之后 `docker logs -f mp-autoorganize` 能看到「识别 → 改名 → 触发 strm 刷新」全流程
+
+**教父插件错放 156 集的全链路实测（2026-11-29）**
+
+专门验证「插件直接落库、不经过 inbox」的场景，每一步都在 NAS / 115 / Emby 上实测：
+
+| 环节 | 实测证据 |
+|---|---|
+| 现象 | `godfather_subscribe` 用正则把 156 集《瓢虫少女 第一季》判成电影，直接落到 `/影视库/电影/瓢虫少女 第一季 ... (2015)`；115 无重命名，strm-gen 按电影映射生成 156 个无元数据 Movie |
+| 前置配置 | `systemconfig.Directories` 从 4 条加到 6 条（新增 2 条类型错配纠错）；`TV_RENAME_FORMAT` 带 `{tmdbid={{tmdbid}}}`；`restore_config.py --check` 全 ✓ |
+| 巡检判定 | `guard` 只读巡检 9 个一级目录，只有「瓢虫少女」判 `fix`（目标库 `/影视库/电视剧` ≠ 源库 `/影视库/电影`），其余 8 个 `suspect`/`ok` 只报告不动；156 文件全量 preview 156/156 收敛到同一剧 |
+| 真实整理 | `guard --yes` 真实 move（当时仍是单批提交）。nginx 600s 返回 504，但 MoviePilot 后端把文件全搬完。落盘复核：源目录残留 **0** 个视频，目标 `/影视库/电视剧/奇迹少女 (2015) {tmdbid=65334}/Season 01~06` 共 **156** 个，20s 后复采样增量 +0 |
+| 504 自愈 | 针对本次暴露的问题改为 `apply_batch_size=10` 分批提交，并以「目标是否落盘」为唯一事实来源；误判的 pending/seen/guard 状态已清理，history 补记完成 |
+| 生成 strm | strm-gen 1.1.11 生成 156 个干净 strm（`奇迹少女 (2015) - SxxEyy.strm`），**0** 个带 `{tmdbid=}` 或重复剧名；PRUNE 清掉 156 个旧失效 strm，电影库假电影条目 **0** |
+| Emby | Series「奇迹少女」`Id=5171405` 带 `Tmdb:65334`，`tvshow.nfo` 自动写入 `<uniqueid type="tmdb">65334</uniqueid>`，156 个 Episode 入库，假电影清零。图文元数据受环境限制，见下 |
+
+**这次暴露并修掉的两个真问题**：
+
+1. **1.1.11**：剧集目录名带 `{tmdbid=}` 后，1.1.9 的年份剥离正则（锚定结尾）失效，
+   strm 文件名重复且把 tmdbid 混进每一集——见主仓库 README 的 v1.1.11 发布说明。
+2. **大合集 504**：见设计原则第 7 条。
+
+备份：`/vol1/1000/docker/strm-gen/bak-fullchain-20261129102201`
+（160 个电影 strm + manifest + 156 条错误 Movie 记录），可回滚。
+
+**刮削图文为什么没落地（环境限制，不是链路 bug）**
+
+实测 NAS 宿主机 `curl https://api.themoviedb.org/...` 返回 `000`（不通），
+只有 MoviePilot 容器走 `PROXY_HOST=http://192.168.0.4:7890` 才能连到 TMDB
+（返回 `401`，即缺 API key 但网络可达）。而「电视剧/每日更新」库的
+`LibraryOptions` 是 `MetadataSavers=['Nfo']`、`MetadataFetchers=None`、
+`EnableInternetProviders=None` —— **纯 nfo 驱动、不联网刮削**。
+
+因此 Emby 能靠目录名里的 `{tmdbid=}` 认出 `Tmdb:65334`（**身份前置已生效**），
+但 `tvshow.nfo` 的 `<plot/>` 为空、无 `<thumb>`，分集显示「第 N 集」；
+对该 Series 触发 `MetadataRefreshMode=FullRefresh` 10 轮也无变化。
+
+要把海报/简介/真实集名也前置，两条可行路径（需确认后实施）：
+
+1. **打开 MoviePilot 整理时的 `scrape=True`**：`systemconfig.ScrapingSwitchs` 已配置
+   `movie_nfo/poster/backdrop/logo: missingOnly`，MoviePilot 走代理能访问 TMDB，
+   整理时会生成 nfo + 海报；再让 strm-gen 把 115 上的 nfo/图片一并同步进 Emby 容器。
+2. **给该 Emby 库启用在线抓取器 + 配 TMDB 代理**，让它自己拉图文。
+
+当前身份前置已保证 Emby **精确匹配到 TMDB 条目、不会刮错片**，只是图文为空。
 
 **遗留（不影响链路）**：
 
