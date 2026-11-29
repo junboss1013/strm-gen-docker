@@ -127,6 +127,10 @@ chmod 600 config.json
   "scan_depth": 2,
   "max_items_per_tick": 3,
   "tick_seconds": 120,
+  "scrape": true,
+  "guard_enabled": true,
+  "junk_cleanup_enabled": true,
+  "junk_max_mb": 5,
   "apply": true,
   "strm_webhook": { "url": "http://127.0.0.1:5679/refresh", "token": "..." }
 }
@@ -144,6 +148,9 @@ chmod 600 config.json
 | `guard_enabled` | 是否巡检媒体库一级目录（接住插件直接落库的转存） |
 | `guard_max_per_tick` | 每轮最多自动纠正几个「放错库」的目录，默认 1 |
 | `guard_preview_timeout` | 巡检样本预览超时，默认 240 秒 |
+| `scrape` | 真实整理时让 MoviePilot 前置刮削、把 nfo/图片写回 115（当前 `true`） |
+| `junk_cleanup_enabled` | 是否自动清理「只有广告/引流文件、无真实视频」的坏目录，默认 `true`（1.1.14） |
+| `junk_max_mb` | 单文件体积低于此值的视频视为引流广告，默认 5 MB（1.1.14） |
 | `apply` | 总开关。`true` 真搬，`false` 只预览（当前为 `true`） |
 
 ---
@@ -173,6 +180,20 @@ MoviePilot 前面的 nginx 默认 600 秒读超时。大合集真实 move 超过
 客户端拿到 504，但 MoviePilot 后端可能已经把文件全搬完了。所以现在按批复核落盘，
 **以 115 上目标文件是否存在为准，不盲信 HTTP 响应**（见设计原则第 7 条）。
 遇到 504 先看 `status` 和 115 目录，别急着重跑，重复提交会让已搬走的文件报「源不存在」。
+
+**8. 发布组引流包：整目录只有广告 mkv，preview 永远识别不出正片（1.1.14）**
+微信转存的「全xx集」引流包，目录里往往只有一两个几百 KB 的 `.mkv`，文件名是
+`【更多高清剧集下载请访问 www.DDHDTV.com】…`，真实剧集根本没转存成功。这种目录
+- 走 inbox：`min_size_mb` 会挡掉，不会整理；
+- 走 guard 巡检（插件直接落库）：preview 识别不出正片，旧逻辑只判 `ok` 跳过，永久残留。
+
+1.1.14 加了 `is_junk_video()`：视频文件名命中推广语（`更多高清/打包下载/广告/预告…`）
+**或**体积 < `junk_max_mb`（默认 5MB）即判为引流垃圾。`_shell_only()` 不再把这类文件
+当正片，整棵树只有垃圾时判为空壳；`guard_verdict()` 增加 `junk` 判定，巡检到就直接删并
+触发 strm-gen 同步清 Emby。**安全边界**：树里只要有一个真实视频（体积正常、无推广语）
+就保留；未知扩展名（rar/zip 等）也保留，避免误删。
+实测：苍兰诀引流包（2 个 636KB 广告 mkv + 36 个假 strm）已从 115 和 Emby 清除，
+同名的 36 集真资源（带 `{tmdbid=130368}`）保留且可播。
 
 ---
 

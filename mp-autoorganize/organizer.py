@@ -61,8 +61,15 @@ SHELL_ALLOWED_EXT = {
     "exe", "db", "ini", "sfv", "log",
 } | SUB_EXT
 SHELL_SUB_DIRS = {"subs", "subtitles", "sub", "字幕", "subtitle"}
-# 明显不是正片的文件名
-JUNK_WORDS = ("sample", "trailer", "预告", "花絮", "广告")
+# 明显不是正片的文件名。发布组引流包的文件名常带下面这些中文推广语，
+# 例如「【更多高清剧集下载请访问 www.DDHDTV.com】【更多剧集打包下载请访问...】.mkv」。
+# 注意：不要加 "www." / ".com" 这类过宽的词，会误伤带发布组署名的正常视频；
+# 真正的兜底是「体积异常小」——引流广告文件通常只有几百 KB，而正片至少几十 MB。
+JUNK_WORDS = (
+    "sample", "trailer", "预告", "花絮", "广告",
+    "更多高清", "更多剧集", "更多电视剧", "更多高清剧集",
+    "打包下载", "下载请访问", "剧集打包",
+)
 
 log = logging.getLogger("organizer")
 
@@ -235,11 +242,32 @@ class Organizer:
         # 媒体库巡检（接住教父插件等「直接落库」的转存）
         self.guard_enabled = bool(cfg.get("guard_enabled", True))
         self.guard_max = int(cfg.get("guard_max_per_tick", 1))
+        # 坏资源清理：整棵树只有广告/引流小文件（无真实视频）时判为空壳并删除。
+        # junk_max_mb 是「单文件体积上限」——低于它的视频视为引流广告，不算正片。
+        self.junk_cleanup = bool(cfg.get("junk_cleanup_enabled", True))
+        self.junk_max = int(cfg.get("junk_max_mb", 5)) * 1024 * 1024
 
     # -- 候选
     def is_junk(self, name):
         low = name.lower()
         return any(w in low for w in JUNK_WORDS)
+
+    def is_junk_video(self, e):
+        """判定一个视频条目是否为「广告/引流垃圾」。
+
+        双重条件（满足其一即可，但都要求确实是视频扩展名）：
+          1) 文件名命中 JUNK_WORDS（更多高清/打包下载/广告/预告…）
+          2) 体积 < junk_max（默认 5MB）—— 正常正片不可能这么小，
+             发布组塞的引流 mkv 通常只有几百 KB。
+        这样既认得出带推广语的大文件，也兜得住改名的极小广告文件。
+        """
+        nm = e.get("name") or ""
+        if ext_of(nm) not in VIDEO_EXT:
+            return False
+        if self.is_junk(nm):
+            return True
+        sz = int(e.get("size") or 0)
+        return 0 < sz < self.junk_max
 
     def inspect(self, path, ftype, budget):
         """返回 (视频数, 视频总大小, 样例名)。budget 是剩余请求次数。"""
@@ -467,7 +495,12 @@ class Organizer:
         return hit
 
     def _shell_only(self, path, depth=0):
-        """整棵树里只剩下附属文件和字幕目录？"""
+        """整棵树里只剩附属文件 / 广告引流垃圾，没有任何真实视频？
+
+        1.1.14 起纳入广告判定：发布组塞的引流 mkv（文件名带推广语或体积
+        异常小）不算正片，整棵树只有这类文件时同样判为空壳。深度放宽到 3
+        层，覆盖「剧根/Season xx/发布组目录/广告.mkv」这种嵌套。
+        """
         try:
             entries = self.mp.ls(path)
         except Exception:
@@ -477,21 +510,29 @@ class Organizer:
         for e in entries:
             nm = e.get("name") or ""
             if e.get("type") == "dir":
-                # release 目录本身也算壳的一部分，只要它整棵树里也没有视频
-                if depth >= 2 or not self._shell_only(path + "/" + nm, depth + 1):
+                if nm in ("@eaDir", "#recycle") or nm.startswith("."):
+                    continue
+                # release 目录本身也算壳的一部分，只要它整棵树里也没有真实视频
+                if depth >= 3 or not self._shell_only(path + "/" + nm, depth + 1):
+                    return False
+            elif ext_of(nm) in VIDEO_EXT:
+                # 视频：只有「广告/引流垃圾」才算壳；真实视频一律保留
+                if not self.is_junk_video(e):
                     return False
             elif ext_of(nm) not in SHELL_ALLOWED_EXT:
                 return False
         return True
 
     def cleanup_shell(self, p, item):
-        """整理后源目录若只剩附属文件，删掉空壳。"""
+        """整理后源目录若只剩附属文件/广告垃圾，删掉空壳。"""
+        if not self.junk_cleanup:
+            return
         try:
             left = self.mp.ls(p)
         except Exception:
             return
         if not left or self._shell_only(p):
-            log.info("清理空壳目录 %s（残留 %d 项）", p, len(left))
+            log.info("清理空壳目录 %s（残留 %d 项，含广告/附属文件）", p, len(left))
             return self._rmdir(p, item)
 
     def _rmdir(self, p, item):
@@ -637,6 +678,7 @@ class Organizer:
         """用样本 preview 判定一级目录是否需要纠正。
 
         判定完全以 MoviePilot 给出的目标路径为准，不靠文件名猜：
+          - 整棵树只有广告/引流垃圾 → junk（坏资源），自动删除
           - 目标库 ≠ 源库  → fix（类型错配，典型就是剧集被插件放进电影库），自动整理
           - 目标仍在原目录 → ok（已规范），跳过
           - 同库但换了目录名 → suspect（命名不规范），只报告不自动动，避免误伤存量
@@ -645,6 +687,26 @@ class Organizer:
         """
         if "{tmdbid=" in d["name"]:
             return ("ok", "目录名已带 TMDB ID（本方案整理产出）", "")
+        # 坏资源优先判定：整棵树只有广告/引流小文件、没有任何真实视频时，
+        # 直接删除（苍兰诀那种「发布组引流包」就是这种情况，preview 永远识别不出
+        # 正片，走 fix 只会反复冷置）。必须先确认有文件且全是垃圾，避免误删空目录/正常库。
+        if self.junk_cleanup and self._shell_only(d["path"]):
+            n = 0
+            stack, budget = [d["path"]], [24]
+            while stack and budget[0] > 0 and n < 3:
+                cur = stack.pop()
+                try:
+                    ents = self.mp.ls(cur)
+                except Exception:
+                    continue
+                budget[0] -= 1
+                for e in ents:
+                    if e.get("type") == "dir":
+                        stack.append(cur + "/" + (e.get("name") or ""))
+                    elif n < 3:
+                        n += 1
+            if n > 0:
+                return ("junk", "整棵树只有广告/引流文件，无真实视频（样本 %d 个文件）" % n, "")
         vids = self.guard_videos(d["path"])
         if not vids:
             return ("ok", "目录内无视频", "")
@@ -673,13 +735,15 @@ class Organizer:
             return 0
         t0 = time.time()
         dirs = self.guard_dirs()
-        fresh, fixes = 0, []
+        fresh, fixes, junks = 0, [], []
         for d in dirs:
             rec = self.guard.get(d["path"]) or {}
             if rec.get("sig") == d["sig"]:
-                # 上次判定要纠正、但还没真正处理过 → 本轮继续（预览后可直接真执行）
+                # 上次判定要处理、但还没真正执行过 → 本轮继续（预览后可直接真执行）
                 if rec.get("verdict") == "fix" and not rec.get("handled"):
                     fixes.append(d)
+                elif rec.get("verdict") == "junk" and not rec.get("handled"):
+                    junks.append(d)
                 continue
             verdict, why, target = self.guard_verdict(d)
             fresh += 1
@@ -690,15 +754,35 @@ class Organizer:
             if verdict == "fix":
                 log.info("[巡检] 需纠正 %s —— %s → %s", d["path"], why, target)
                 fixes.append(d)
+            elif verdict == "junk":
+                log.info("[巡检] 广告坏目录 %s —— %s", d["path"], why)
+                junks.append(d)
             elif verdict == "suspect":
                 log.warning("[巡检] 疑似不规范（仅报告）%s —— %s → %s", d["path"], why, target)
             else:
                 log.debug("[巡检] 跳过 %s：%s", d["path"], why)
         save_json("guard.json", self.guard)
-        log.info("[巡检] %d 个一级目录，新判定 %d 个，需纠正 %d 个，耗时 %.0fs",
-                 len(dirs), fresh, len(fixes), time.time() - t0)
+        log.info("[巡检] %d 个一级目录，新判定 %d 个，需纠正 %d 个，广告坏目录 %d 个，耗时 %.0fs",
+                 len(dirs), fresh, len(fixes), len(junks), time.time() - t0)
 
         done = 0
+        # 广告坏目录：直接删除（不 preview，永远识别不出正片）。删除后从 guard
+        # 移除签名，让下一轮重新巡检；计数进 done 触发 strm-gen 清 Emby/失效 strm。
+        for d in junks[: self.guard_max]:
+            if dry or not self.apply:
+                log.info("[巡检][预览] 将删除广告坏目录 %s", d["path"])
+                continue
+            why = (self.guard.get(d["path"]) or {}).get("reason", "广告坏目录")
+            self._rmdir(d["path"], d)
+            self.guard.pop(d["path"], None)
+            save_json("guard.json", self.guard)
+            append_history({
+                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "source": d["path"], "kind": "junk_removed", "reason": why,
+            })
+            log.info("[巡检] 已删除广告坏目录 %s", d["path"])
+            done += 1
+
         for d in fixes[: self.guard_max]:
             n, sz, _ = self.inspect(d["path"], "dir", [40])
             if n == 0:

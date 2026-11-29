@@ -26,6 +26,8 @@
   "guard_enabled": true,
   "guard_max_per_tick": 1,
   "guard_preview_timeout": 240,
+  "junk_cleanup_enabled": true,
+  "junk_max_mb": 5,
   "apply": false,
   "strm_webhook": {
     "url": "http://127.0.0.1:5679/refresh",
