@@ -31,6 +31,38 @@ VIDEO_EXT = {
     ".ts", ".m2ts", ".iso", ".rmvb", ".vob", ".mpg", ".mpeg",
 }
 
+# ---- 1.1.12：元数据实体同步（MoviePilot 前置刮削写回 115 的 nfo / 图片）----
+# 这些是真实文件，不是 .strm 直链：必须下载到 /out 并随 tar 一起进 Emby 容器，
+# 否则纯 NFO 驱动的媒体库只认得目录名里的 {tmdbid=} 身份，拿不到海报/简介/真实集名。
+META_EXTRA_EXT = {
+    ("." + e.strip().lstrip(".").lower())
+    for e in os.environ.get("META_EXTRA_EXT", "").split(",") if e.strip()
+}
+META_EXT = {".nfo", ".jpg", ".jpeg", ".png", ".webp", ".tbn"} | META_EXTRA_EXT
+TRACKED_EXT = {".strm"} | META_EXT          # manifest / PRUNE 统一认领的扩展名
+META_SYNC = os.environ.get("META_SYNC", "1").strip().lower() not in ("0", "false", "no", "off")
+META_REFRESH = os.environ.get("META_REFRESH", "1").strip().lower() not in ("0", "false", "no", "off")
+META_MAX_BYTES = int(float(os.environ.get("META_MAX_MB", "30") or 30) * 1024 * 1024)
+META_RETRIES = int(os.environ.get("META_RETRIES", "3") or 3)
+# 每下载一个元数据实体后的间隔（秒）：115 开放平台有频率风控，串行 + 限速可避免冷却
+META_SLEEP = float(os.environ.get("META_SLEEP", "0.25") or 0)
+# MoviePilot 开放平台下载通道。115 CDN 对 MoviePilot 刮削上传的 nfo/图片返回
+# 403 no cookie（视频直链不受影响），因此默认改走 /storage/download 拿实体字节。
+MP_API = os.environ.get("MP_API", "").rstrip("/")
+MP_API_KEY = os.environ.get("MP_API_KEY", "")          # 推荐：X-API-KEY，单个 token
+MP_USER = os.environ.get("MP_USER", "")                # 备选：账号密码换 Bearer
+MP_PASS = os.environ.get("MP_PASS", "")
+MP_STORAGE = os.environ.get("MP_STORAGE", "u115")
+MP_ALIST_PREFIX = os.environ.get("MP_ALIST_PREFIX", "/🥝115网盘/115")
+_MP_TOKEN = ""
+_MP_TOKEN_TS = 0.0
+_META_CHANNEL_LOG = set()
+# 图片常见尾巴：MoviePilot 有时写 <视频stem>-poster.jpg 之类，需跟随 strm 改名
+_IMG_SUFFIXES = (
+    "-poster", "-fanart", "-thumb", "-backdrop", "-landscape", "-logo",
+    "-clearlogo", "-clearart", "-disc", "-banner", "-season",
+)
+
 # ---- 删除同步（源文件消失 → 删 strm + 删 Emby 条目）----
 PRUNE_ENABLED = os.environ.get("PRUNE_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
 PRUNE_MAX_PERCENT = float(os.environ.get("PRUNE_MAX_PERCENT", "50") or 50)
@@ -152,6 +184,10 @@ def is_video(name):
     return os.path.splitext(name)[1].lower() in VIDEO_EXT
 
 
+def is_meta(name):
+    return os.path.splitext(name)[1].lower() in META_EXT
+
+
 def parse_se(text):
     """从文件名/目录名解析 (季, 集)，解析不到返回 (None, None)。
 
@@ -217,13 +253,18 @@ def gen_se(name, fallback=1):
 
 
 def walk(path, rel=""):
+    """递归列出视频与元数据文件，yield (rel, name, full, size)。
+
+    1.1.12：一次遍历同时收集两类文件。若元数据同步另起一次递归，115 每个目录的
+    list_dir 请求会翻倍，极易再次触发 115 开放平台风控（历史上真实踩过）。
+    """
     for it in list_dir(path):
         name = it.get("name", "")
         full = path.rstrip("/") + "/" + name
         if it.get("is_dir"):
             yield from walk(full, os.path.join(rel, name) if rel else name)
-        elif is_video(name):
-            yield (rel, name, full)
+        elif is_video(name) or is_meta(name):
+            yield (rel, name, full, it.get("size") or 0)
 
 
 def direct_url(public_prefix, alist_full_path):
@@ -324,8 +365,160 @@ def _emit_strm(sp, url):
         f.write(url)
 
 
+def _need_fetch(dest, size):
+    """本地已有有效副本、且大小与远端一致就跳过下载。
+
+    保住 mtime 很关键：Emby 按 (mtime, size) 判断文件变化，每轮全量覆盖元数据
+    会让上万文件被当新文件反复探测。Alist 对刚秒传的文件可能返回 size=0，
+    此时认为「大小未知」，本地已有非空副本就跳过，避免每轮抖动重下。
+    """
+    if not os.path.isfile(dest):
+        return True
+    try:
+        local = os.path.getsize(dest)
+    except Exception:
+        return True
+    if local == 0:
+        return True
+    if size and size > 0:
+        return local != size
+    return False
+
+
+def _alist_to_mp(path):
+    """Alist 挂载路径 → MoviePilot 的 115 内部路径。
+
+    Alist: /🥝115网盘/115/影视库/电视剧/xxx
+    MP   : /影视库/电视剧/xxx
+    """
+    if MP_ALIST_PREFIX and path.startswith(MP_ALIST_PREFIX):
+        return path[len(MP_ALIST_PREFIX):] or "/"
+    return path
+
+
+def _mp_token(force=False):
+    global _MP_TOKEN, _MP_TOKEN_TS
+    if not force and _MP_TOKEN and time.time() - _MP_TOKEN_TS < 1800:
+        return _MP_TOKEN
+    r = requests.post(MP_API + "/login/access-token",
+                      data={"username": MP_USER, "password": MP_PASS}, timeout=30)
+    _MP_TOKEN = (r.json() or {}).get("access_token") or ""
+    _MP_TOKEN_TS = time.time()
+    return _MP_TOKEN
+
+
+def _download_bytes(alist_path):
+    """下载元数据实体字节，返回 (bytes|None, 通道名)。
+
+    通道 1（默认）：MoviePilot POST /storage/download。走 115 开放平台，
+      实测能拿到 poster.jpg / nfo 的真实字节（HTTP 200，JPEG 头 ffd8ffe0），
+      不受 115 CDN「no cookie」限制；只要 storage/path/name/type 四个字段。
+    通道 2（回退）：Alist /d/。对已被 CDN 缓存的文件仍有效，保持旧版兼容；
+      但 MoviePilot 刮削上传的小文件普遍返回 403 no cookie，故只作兜底。
+    """
+    if MP_API and (MP_API_KEY or (MP_USER and MP_PASS)):
+        mp_path = _alist_to_mp(alist_path)
+        item = {"storage": MP_STORAGE, "path": mp_path,
+                "name": os.path.basename(mp_path), "type": "file"}
+        for attempt in range(2):
+            try:
+                if MP_API_KEY:
+                    h = {"X-API-KEY": MP_API_KEY, "Content-Type": "application/json"}
+                else:
+                    h = {"Authorization": "Bearer " + _mp_token(force=(attempt > 0)),
+                         "Content-Type": "application/json"}
+                r = requests.post(MP_API + "/storage/download",
+                                  headers=h, json=item, timeout=120)
+                body = r.content or b""
+                if r.status_code == 200 and body and len(body) <= META_MAX_BYTES:
+                    return body, "moviepilot"
+            except Exception:
+                pass
+    url = ALIST + "/d" + urllib.parse.quote(alist_path, safe="/")
+    headers = {"Authorization": TOKEN or "", "User-Agent": "Mozilla/5.0"}
+    for attempt in range(META_RETRIES):
+        try:
+            r = requests.get(url, headers=headers, timeout=90, allow_redirects=True)
+            body = r.content or b""
+            if r.status_code == 200 and body and len(body) <= META_MAX_BYTES:
+                return body, "alist"
+        except Exception:
+            pass
+        time.sleep(1.0 + attempt * 1.5)
+    return None, ""
+
+
+def fetch_meta(alist_path, dest, size=0):
+    """下载 115 上的元数据实体到 dest，返回 (可用, 本轮是否新写入)。
+
+    本地已有且大小一致就跳过，保住 mtime；下载失败但本地有旧副本时仍返回「可用」，
+    避免 PRUNE 把可用元数据误删。META_SLEEP 控制请求间隔，规避 115 频率风控。
+    """
+    if not _need_fetch(dest, size):
+        return True, False
+    body, channel = _download_bytes(alist_path)
+    if META_SLEEP > 0:
+        time.sleep(META_SLEEP)
+    if body:
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        tmp = dest + ".part"
+        with open(tmp, "wb") as f:
+            f.write(body)
+        os.replace(tmp, dest)
+        if channel and channel not in _META_CHANNEL_LOG:
+            _META_CHANNEL_LOG.add(channel)
+            print(f"  [META] 下载通道: {channel}", flush=True)
+        return True, True
+    if os.path.isfile(dest) and os.path.getsize(dest) > 0:
+        print(f"  [META] 下载失败，保留旧副本: {os.path.basename(dest)}", flush=True)
+        return True, False
+    print(f"  [META] 下载失败: {os.path.basename(dest)}"
+          f"（MP={'on' if MP_API and (MP_API_KEY or (MP_USER and MP_PASS)) else 'off'}）", flush=True)
+    return False, False
+
+
+def _meta_target(out, dtype, rel, name, video_map, dir_map=None):
+    """计算元数据实体在 /out 里的落盘路径。
+
+    MoviePilot 把分集 nfo/图片按「视频文件 stem」命名（如「在我们当中 - S01E05.nfo」），
+    而 strm-gen 生成的 strm 名可能额外带集标题。因此按 (源相对目录, 视频 stem) 反查
+    本轮真实落盘的 strm stem，让 nfo/缩略图与 strm 同名 —— Emby 才挂得上分集元数据。
+    根目录级文件（tvshow.nfo / poster.jpg / fanart.jpg / season01-poster.jpg …）
+    则按源相对目录原样落盘，目录名保持带 {tmdbid=} 的原样，Emby 才能认 Series 身份。
+    """
+    stem, ext = os.path.splitext(name)
+    ext = ext.lower()
+    hit = video_map.get((rel, stem))
+    suffix = ""
+    if not hit:
+        for suf in _IMG_SUFFIXES:
+            base = stem[:-len(suf)] if stem.endswith(suf) else None
+            if base and video_map.get((rel, base)):
+                hit, suffix = video_map[(rel, base)], suf
+                break
+    if hit:
+        return os.path.join(os.path.dirname(hit),
+                            safe_filename(os.path.basename(hit) + suffix + ext))
+    # 优先落到该源目录对应的 strm 目录。MoviePilot 写的是「Season 01」，
+    # 而 strm-gen 生成的季目录是「Season 1」（不补零）；若按源目录名原样落盘，
+    # season.nfo / 季 poster.jpg 会跟 strm 分家，Emby 读不到。
+    d = (dir_map or {}).get(rel)
+    if not d:
+        if dtype == "movie":
+            folder = rel.split(os.sep)[0] if rel else clean(stem)
+            d = os.path.join(out, folder)
+        else:
+            parts = [p for p in rel.split(os.sep) if p] if rel else []
+            d = os.path.join(out, *parts) if parts else out
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, safe_filename(name))
+
+
 def process(cfg, mapping, root):
-    """生成某个映射的 strm。返回 (数量, 容器内绝对路径列表)。"""
+    """生成某个映射的 strm + 元数据实体。
+
+    返回 (strm 数, 容器内绝对路径列表, 本轮新写入的元数据数)。
+    """
     src, dtype, target = mapping["alist_path"], mapping["type"], mapping["emby_path"]
     public_prefix = cfg["public_prefix"]
     if not public_prefix:
@@ -335,11 +528,18 @@ def process(cfg, mapping, root):
     os.makedirs(out, exist_ok=True)
     cnt = 0
     written = []
+    metas = []        # 元数据实体：(rel, name, full, size)
+    video_map = {}    # (源相对目录, 视频 stem) -> 本轮 strm 落盘 stem（含目录）
+    dir_map = {}      # 源相对目录 -> 本轮 strm 实际落盘目录（季目录补零差异靠它对齐）
     ep_counter = {}   # (series, season) -> 下一个可用集号（解析失败时兜底）
     fallback_n = 0
-    pending_fb = []   # 未识别出集号的文件：(series, season, name, full)，等全剧解析完再分配号
+    pending_fb = []   # 未识别出集号的文件：(rel, series, season, name, full)
 
-    for rel, name, full in walk(src):
+    for rel, name, full, size in walk(src):
+        if is_meta(name):
+            if META_SYNC:
+                metas.append((rel, name, full, size))
+            continue
         if dtype == "movie":
             # 文件直接放在一级电影目录里时 rel 只有一段、不含分隔符，此时仍应
             # 取一级目录名（MoviePilot 整理后的规范结构正是「片名 (年) {tmdbid=}/片名.mp4」）。
@@ -371,7 +571,7 @@ def process(cfg, mapping, root):
                 # 未识别集号：先挂起。绝不能立刻从 E1 开始编号 —— 那会跟真实的
                 # 第一集撞名，把 E1/E2 的 strm 覆盖成花絮/整季合集文件。
                 # 等本剧所有文件的集号都解析完，再从「最大集号 + 1」往后分配。
-                pending_fb.append((series, season, name, full))
+                pending_fb.append((rel, series, season, name, full))
                 continue
             else:
                 ep = f_ep
@@ -390,9 +590,11 @@ def process(cfg, mapping, root):
         _emit_strm(sp, url)
         cnt += 1
         written.append(sp)
+        video_map[(rel, os.path.splitext(name)[0])] = os.path.splitext(sp)[0]
+        dir_map[rel] = os.path.dirname(sp)
 
     # 第二遍：给挂起的未识别文件分配号，从该剧已用最大集号往后排
-    for series, season, name, full in pending_fb:
+    for rel, series, season, name, full in pending_fb:
         key = (series, season)
         ep = ep_counter.get(key, 1)
         ep_counter[key] = ep + 1
@@ -408,15 +610,31 @@ def process(cfg, mapping, root):
         _emit_strm(sp, direct_url(public_prefix, full))
         cnt += 1
         written.append(sp)
+        video_map[(rel, os.path.splitext(name)[0])] = os.path.splitext(sp)[0]
+        dir_map[rel] = os.path.dirname(sp)
 
     if fallback_n:
         print(f"  [WARN] {mapping['alist_path']} 有 {fallback_n} 个文件没解析出集号，已按顺序编号", flush=True)
+
+    # 第三遍：同步元数据实体。必须排在两遍视频处理之后 —— video_map 此时才包含
+    # 所有 strm 的真实落盘 stem（含兜底编号的集），分集 nfo/图片才能正确跟随改名。
+    meta_new = 0
+    if META_SYNC and metas:
+        for rel, name, full, size in metas:
+            mp = _meta_target(out, dtype, rel, name, video_map, dir_map)
+            ok, changed = fetch_meta(full, mp, size)
+            if ok:
+                written.append(mp)
+                meta_new += 1 if changed else 0
+        print(f"  [META] {mapping['alist_path']} 元数据 {len(written) - cnt}/{len(metas)}"
+              f" 个已就位（本轮新写入 {meta_new}）", flush=True)
+
     # 转成 Emby 容器内绝对路径
     container_paths = []
     for p in written:
         relp = os.path.relpath(p, root)
         container_paths.append("/" + relp.replace(os.sep, "/"))
-    return cnt, container_paths
+    return cnt, container_paths, meta_new
 
 
 def load_manifest():
@@ -454,7 +672,9 @@ def _local_orphans(key, cur, old_paths):
     out = []
     for dirpath, dirnames, filenames in os.walk(root):
         for f in filenames:
-            if not f.lower().endswith(".strm"):
+            # 1.1.12：元数据实体同样受 manifest 对账管辖，否则删掉的 nfo/图片
+            # 会留在 /out 里被下一轮 tar 推回 Emby，形成「删了又长回来」。
+            if os.path.splitext(f)[1].lower() not in TRACKED_EXT:
                 continue
             fp = os.path.join(dirpath, f)
             rel = os.path.relpath(fp, OUT_ROOT).replace(os.sep, "/")
@@ -770,13 +990,16 @@ def prune_removed(cfg, current):
     total_del = 0
     skipped = {}
     for key, old_paths in old.items():
-        cur = set(current.get(key) or [])
+        cur_all = set(current.get(key) or [])
+        # 1.1.12：安全阀只按 strm 判断。current 现在也含 nfo/图片，
+        # 若直接用 cur_all 判空，源异常（0 个 strm）时可能只剩元数据而不触发保护。
+        cur = {p for p in cur_all if p.lower().endswith(".strm")}
         if not cur:
             print(f"[PRUNE] {key} 本轮 0 个 strm，判定为源异常，跳过删除", flush=True)
             skipped[key] = list(old_paths or [])
             continue
-        removed = [p for p in (old_paths or []) if p not in cur]
-        for p in _local_orphans(key, cur, old_paths):
+        removed = [p for p in (old_paths or []) if p not in cur_all]
+        for p in _local_orphans(key, cur_all, old_paths):
             if p not in removed:
                 removed.append(p)
         if not removed:
@@ -838,9 +1061,12 @@ def prune_removed(cfg, current):
                 empty_tops.append(d)
 
         # 先删 Emby 条目（ValidationOnly 扫描不会移除已消失文件的条目，必须显式删）
+        # 1.1.12：只有 strm 路径才对应 Emby 的 Movie/Episode 条目 Path；
+        # nfo/图片路径传进去不会命中任何条目，但过滤掉能避免无谓反查。
+        removed_strm = [p for p in removed if p.lower().endswith(".strm")]
         if PRUNE_DELETE_EMBY:
             try:
-                de, ds = _emby_remove_for_paths(cfg, removed, empty_tops)
+                de, ds = _emby_remove_for_paths(cfg, removed_strm, empty_tops)
                 if de or ds:
                     print(f"[PRUNE]   删除 Emby 条目：分集/电影 {de} 个，空剧/空片 {ds} 个", flush=True)
                 else:
@@ -939,8 +1165,14 @@ def _save_scan_state(d):
         pass
 
 
-def trigger_scan(cfg):
+def trigger_scan(cfg, meta_changed=False):
     """触发 Emby 入库扫描（快速模式），带卡死自愈。
+
+    meta_changed=True（库里存在 nfo/图片实体）时统一改用 Default 刷新。
+    1.1.13 修正：1.1.12 按「本轮是否新写入元数据」判断，导致元数据已就位后的
+    后续轮次退回纯 ValidationOnly——它只校验文件存在，对「目录已存在但 Series
+    条目被清掉」的剧不会重建条目，图文因此读不到。Default 同样能发现新增文件，
+    且该库 MetadataSavers 只有 Nfo、无在线抓取器，只解析本地文件、不请求外网。
 
     【为什么不用 /Library/Refresh】
     实测 /Library/Refresh 会启动全库扫描并对每个已有 strm 完整重新刮削
@@ -1001,12 +1233,17 @@ def trigger_scan(cfg):
             # 该接口会忽略 Path 直接启动全库扫描，几小时跑不完，还会批量删条目。
             print(f"[SCAN] {path} 找不到对应库 folder，跳过（不影响入库）", flush=True)
             continue
+        # 1.1.13：一次刷新搞定。库里有 nfo/图片就用 Default（能建 Series、
+        # 解析本地元数据），否则用秒级 ValidationOnly。分两次发请求既浪费，
+        # 又容易在「本轮无新写入」时漏掉 Default，导致条目建不出来、图文不落地。
+        use_default = bool(meta_changed and META_REFRESH)
+        mode = "Default" if use_default else "ValidationOnly"
         try:
             url = (base + f"/Items/{fid}/Refresh?Recursive=true"
-                   "&MetadataRefreshMode=ValidationOnly&ImageRefreshMode=ValidationOnly"
+                   f"&MetadataRefreshMode={mode}&ImageRefreshMode={mode}"
                    "&ReplaceAllMetadata=false&ReplaceAllImages=false")
             r = requests.post(url, headers=h, timeout=300)
-            print(f"[SCAN] {path} (folder_id={fid}) -> HTTP {r.status_code}", flush=True)
+            print(f"[SCAN] {path} (folder_id={fid}) {mode} -> HTTP {r.status_code}", flush=True)
             if r.status_code in (200, 204):
                 done += 1
         except Exception as e:
@@ -1057,12 +1294,16 @@ def main():
     os.makedirs(OUT_ROOT, exist_ok=True)
 
     total = 0
+    meta_total = 0
+    meta_present = 0
     current = {}
     for m in cfg["mappings"]:
-        n, paths = process(cfg, m, OUT_ROOT)
+        n, paths, mn = process(cfg, m, OUT_ROOT)
         total += n
+        meta_total += mn
+        meta_present += max(0, len(paths) - n)
         current["/" + str(m["emby_path"]).strip("/")] = paths
-        print(f"[OK] {m['alist_path']} -> {m['emby_path']} : {n} strm", flush=True)
+        print(f"[OK] {m['alist_path']} -> {m['emby_path']} : {n} strm, {len(paths) - n} 元数据", flush=True)
 
     # 源文件已删除 → 先清本地 strm，再清容器文件/空目录，最后删 Emby 条目。
     # 必须排在 sync 之前：本地不清干净，tar 会把刚删掉的文件又推回媒体库。
@@ -1085,11 +1326,13 @@ def main():
 
     if cfg["auto_scan"]:
         try:
-            if trigger_scan(cfg):
+            # 1.1.13：按「本轮库里是否有元数据实体」判断，而不是「是否新写入」。
+            # 否则元数据已就位后的每一轮都会退化成纯 ValidationOnly。
+            if trigger_scan(cfg, meta_changed=(meta_present > 0)):
                 print("[SCAN] Emby 媒体库刷新已触发", flush=True)
         except Exception as e:
             print(f"[SCAN] 跳过/失败: {e}", flush=True)
-    print(f"[DONE] 共 {total} 个 strm", flush=True)
+    print(f"[DONE] 共 {total} 个 strm，本轮新写入元数据 {meta_total} 个", flush=True)
 
 
 if __name__ == "__main__":

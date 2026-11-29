@@ -202,6 +202,101 @@ TV_RENAME_FORMAT='{{title}}{% if year %} ({{year}}){% endif %}{% if tmdbid %} {t
 「第 1 集」）。单集 strm 文件名由 strm-gen 1.1.11 负责保持干净，不会带 `{tmdbid=}`。
 改完要重启 MoviePilot 才生效；配置可用 `strm-conventions/restore_config.py --apply` 恢复。
 
+### v1.1.13：元数据已就位后仍要走 Default 刷新（修 1.1.12 的漏刷新）
+
+1.1.12 用「本轮是否**新写入**元数据」决定是否追加 Default 刷新。实测发现：
+首轮同步 208 个元数据后图文正常，但之后每一轮 `本轮新写入元数据 0 个`，
+扫描退回纯 `ValidationOnly`——它只校验文件存在，**对「目录已存在但 Series
+条目被清掉」的剧不会重建条目**，于是新剧在 Emby 里查不到、nfo 白同步了。
+
+另外，Emby 曾有一个 `Scan media library` 全库扫描卡死在 13.45%（库有
+71 万 Episode），期间定向刷新的 `HTTP 204` 会被吞掉。手动
+`DELETE /ScheduledTasks/Running/{id}` 停掉卡死任务后，补一次 Default
+刷新，5 部剧全部落地：
+
+| 剧集 | Overview | 主海报 | Tmdb | 分集真实集名 |
+|---|---|---|---|---|
+| 在我们当中 (2026) | 60 字 | ✓ | 229544 | 第 1 集…（TMDB 无中文集名） |
+| 青春共体 (2026) | 50 字 | ✓ | 291507 | 风骚上帝 / 跟耶稣一样 / 不洁之念… |
+| 伟大的长征 (2026) | 247 字 | ✓ | 297253 | 二苏大盛会背后的危局 / 中央苏区北大门失守… |
+| 黑色五叶草 (2017) | 43 字 | ✓ | 73223 | 第 171 集… |
+| 奇迹少女 (2015) | 257 字 | ✓ | 65334 | 圣诞爪 / 暴雪 / 泡泡乐 / 法老王… |
+
+修法：
+
+- `main()` 改按「本轮库里**存在**元数据实体」（`meta_present`）判断，
+  不再按「是否新写入」；
+- `trigger_scan()` 合并成一次刷新：有元数据就 `Default`，否则
+  `ValidationOnly`。分两次发请求既多余又容易漏；
+- `Default` 同样能发现新增文件、建 Series，且该库无在线抓取器，
+  只解析本地 nfo，不会退化成几小时的全库联网刮削。
+
+运维提示：若 Emby 的 `Scan media library` 长时间卡在同一进度，
+先停掉该计划任务再做定向刷新，否则刷新请求会被吞。
+
+### v1.1.12：把 MoviePilot 前置刮削的 nfo / 图片同步进 Emby 容器
+
+**背景**。方案①（整理时 `scrape=True`）部署后，MoviePilot 确实把元数据写回了 115：
+
+```
+影视库/电视剧/在我们当中 (2026) {tmdbid=229544}/
+    tvshow.nfo  poster.jpg  fanart.jpg  backdrop.jpg  logo.png  season01-poster.jpg
+    Season 01/  在我们当中 - S01E05.mkv
+                在我们当中 - S01E05.nfo
+                在我们当中 - S01E05.jpg
+```
+
+但 `strm-gen` 只生成 `.strm`，这些 nfo/图片从未进过 Emby 容器，所以库里只有
+`{tmdbid=}` 身份、没有海报/简介/真实集名。本版补上这一段。
+
+**难点：115 CDN 的 `no cookie`**。图片/nfo 走 Alist `/d/` 会 302 到
+`cdnfhnfile.115.com`，绝大多数返回 `403 {"message":"no cookie"}`——实测 7 个样本
+只成功 2 个，且重试无效；而**视频直链仍是 206 + 真实 MKV 字节**。
+根因是 MoviePilot 走 115 开放平台上传的小文件，与 Alist 的 web cookie 通道
+不共用下载凭据。给 raw_url 补 UA / Referer / 空 Cookie 都无效。
+
+**解法：改走 MoviePilot 的开放平台下载**。`POST /api/v1/storage/download`，
+body 只要 4 个字段（`storage` / `path` / `name` / `type`），用 `X-API-KEY`
+单 token 鉴权即可，实测 4/4 返回真实字节：
+
+| 文件 | HTTP | 大小 | 文件头 |
+|---|---|---|---|
+| `poster.jpg` | 200 | 1213223 | `ffd8ffe0`（JPEG） |
+| `backdrop.jpg` | 200 | 465084 | `ffd8ffe0`（JPEG） |
+| `tvshow.nfo` | 200 | 4081 | `<?xml version=` |
+| `在我们当中 - S01E05.nfo` | 200 | 363 | `<?xml version=` |
+
+`fetch_meta()` 做成双通道：配了 `MP_API` + `MP_API_KEY` 优先走 MoviePilot，
+否则回退 Alist `/d/`（对已被 CDN 缓存的文件仍有效，保持旧版兼容）。
+
+**命名映射**（`_meta_target()`）。MoviePilot 按「视频文件 stem」命名分集
+nfo/图片，而 strm-gen 生成的 strm 名可能带集标题、季目录也不补零：
+
+- 分集 `剧名 - S01E05.nfo/.jpg` → 按 `(源目录, 视频 stem)` 反查本轮 strm
+  落盘 stem，**改成与 strm 同名**，Emby 才能把元数据挂到分集上；
+- `<视频stem>-poster.jpg` 这类带后缀的同样跟随；
+- `tvshow.nfo` / `poster.jpg` / `season01-poster.jpg` 按源相对目录原样落盘，
+  **目录名保留 `{tmdbid=}`**，Emby 继续按 ID 认 Series；
+- `season.nfo` 等季级文件落到 strm 实际目录（`Season 01` → `Season 1`），
+  否则会跟 strm 分家、Emby 读不到。
+
+**对账与刷新**。`.nfo/.jpg/.jpeg/.png/.webp/.tbn` 纳入 `TRACKED_EXT`：
+进 manifest、进 PRUNE 的本地孤儿扫描，源文件删掉时元数据一起删，
+不会再被下一轮 tar 推回媒体库。安全阀仍只按 `.strm` 判空（防止
+「0 个 strm 但只剩元数据」时绕过源异常保护），删 Emby 条目也只传 strm 路径。
+本轮有新元数据落盘时，`trigger_scan()` 追加一次
+`MetadataRefreshMode=Default` 刷新让 Emby 解析本地 nfo——该库
+`MetadataSavers=['Nfo']` 且无在线抓取器，只解析本地文件、不请求外网，
+不会退化成几小时的全库联网刮削。
+
+**新增配置项**：`MP_API` / `MP_API_KEY` / `MP_STORAGE` / `MP_ALIST_PREFIX`、
+`META_SYNC` / `META_REFRESH` / `META_SLEEP` / `META_MAX_MB` / `META_RETRIES` /
+`META_EXTRA_EXT`。`MP_API_KEY` 建议用同目录 `.env` 注入（compose 里是
+`${MP_API_KEY:-}` 占位），**不要提交真实 token**。下载串行 + `META_SLEEP`
+间隔，避免再次触发 115 频率风控；本地已有且大小一致则跳过、保住 mtime。
+
+配套单测 44/44 通过（含 1.1.8~1.1.11 回归、命名映射、双通道、PRUNE 认领）。
+
 ### v1.1.11：带 `{tmdbid=}` 的剧集目录名不再污染单集 strm 文件名
 
 「刮削前置」把 TMDB ID 写进了一级目录名（`奇迹少女 (2015) {tmdbid=65334}`），

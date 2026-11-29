@@ -14,6 +14,11 @@
      剧集目录名带 {tmdbid=xxx}，Emby 扫到即可按 ID 直接刮削，
      等于把刮削前置到「重命名」这一步。
 
+所有 u115 目录配置的 scraping 必须是 True：这是「前置刮削」的总开关，
+MoviePilot 整理时会把 tvshow.nfo / poster.jpg / 分集 nfo 图片写回 115，
+再由 strm-gen 1.1.12+ 同步进 Emby 容器。若这里是 False，Emby 只有
+{tmdbid=} 身份、拿不到海报/简介/真实集名（2026-11-29 实测结论）。
+
 用法：
     ./restore_config.py --check    # 只检查现状，不写入
     ./restore_config.py --apply    # 写入并提示重启
@@ -48,7 +53,7 @@ def _entry(name, priority, media_type, download_path, library_path):
         "storage": "u115",
         "priority": priority,
         "renaming": True,
-        "scraping": False,
+        "scraping": True,   # 前置刮削：nfo/图片写回 115，供 strm-gen 同步进 Emby
         "media_type": media_type,
         "library_path": library_path,
         "monitor_mode": "fast",
@@ -68,6 +73,7 @@ def _entry(name, priority, media_type, download_path, library_path):
 
 DIRECTORY_ENTRIES = [
     _entry("115电视剧", 1, "电视剧", "/影视库/电视剧", "/影视库/电视剧"),
+    _entry("115电影", 3, "电影", "/影视库/电影/", "/影视库/电影/"),
     _entry("115纠错-TV源电影库", 4, "电视剧", "/影视库/电影/", "/影视库/电视剧/"),
     _entry("115纠错-MOVIE源剧库", 5, "电影", "/影视库/电视剧/", "/影视库/电影/"),
 ]
@@ -122,7 +128,11 @@ def apply():
             dirs.append(std)
             action = "追加"
         else:
-            dirs[idx] = std
+            # 保留线上已有字段（不同版本 MoviePilot 的目录配置字段可能更多），
+            # 只用标准条目覆盖同名键，避免整条替换把其他配置抹掉。
+            merged = dict(dirs[idx])
+            merged.update(std)
+            dirs[idx] = merged
             action = "更新"
         print(f"✓ 目录配置 {action}「{std['name']}」")
     payload = json.dumps(dirs, ensure_ascii=False).replace("'", "''")

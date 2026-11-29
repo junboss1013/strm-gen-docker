@@ -154,6 +154,7 @@ class MP:
         self.user = m["username"]
         self.pwd = m["password"]
         self.token = None
+        self.cfg_scrape = False   # 由 Organizer 依 config.scrape 注入
 
     # -- 底层
     def _raw(self, method, path, body=None, timeout=60, token=None):
@@ -204,7 +205,10 @@ class MP:
             "target_storage": self.cfg_target_storage,
             "transfer_type": "move",
             "preview": bool(preview),
-            "scrape": False,
+            # 真实整理时按 config.scrape 开启刮削：MoviePilot 会把 tvshow.nfo /
+            # movie.nfo / poster / backdrop 等写回 u115 网盘媒体同目录，
+            # 由 strm-gen 1.1.12 同步进 Emby。预览阶段绝不刮削（避免写垃圾 nfo）。
+            "scrape": bool(self.cfg_scrape) and not preview,
         }
         return self.req("POST", "/transfer/manual", body, timeout)
 
@@ -218,6 +222,8 @@ class Organizer:
         self.mp = MP(cfg)
         self.mp.cfg_storage = cfg["storage"]
         self.mp.cfg_target_storage = cfg.get("target_storage", cfg["storage"])
+        # 前置刮削总开关：真实整理时让 MoviePilot 把 nfo/图片写回 115 网盘
+        self.mp.cfg_scrape = bool(cfg.get("scrape", False))
         self.apply = cfg.get("apply", False) if apply is None else apply
         self.seen = load_json("seen.json", {})
         self.pending = load_json("pending.json", {})

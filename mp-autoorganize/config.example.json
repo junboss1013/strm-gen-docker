@@ -22,6 +22,7 @@
   "preview_timeout": 420,
   "apply_timeout": 600,
   "apply_batch_size": 10,
+  "scrape": true,
   "guard_enabled": true,
   "guard_max_per_tick": 1,
   "guard_preview_timeout": 240,

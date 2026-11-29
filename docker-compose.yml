@@ -6,7 +6,7 @@
 services:
   strm-gen:
     container_name: strm-gen
-    image: bossjun/strm-gen:1.1.11
+    image: bossjun/strm-gen:1.1.13
     # ghcr.io/junboss1013/strm-gen:latest 也可用（需先在网页把包设为 Public）
     # 本地改完代码想自用时，改用下面两行代替 image：
     # build: .
@@ -82,6 +82,21 @@ services:
       # 注：EMBY_NEW_SCAN_* 已移除。它用 Library/Refresh?Path= 给新剧单独扫描，
       # 实测该接口会忽略 Path 直接启动全库扫描（几小时，且会误删条目）；
       # 而 ValidationOnly 刷新本身就能为新剧建条目，无需额外扫描。
+
+      # ---- 1.1.12：元数据实体同步（MoviePilot 前置刮削写回 115 的 nfo / 图片）----
+      # 115 CDN 对 MoviePilot 上传的小文件会返回 403 no cookie（视频直链不受影响），
+      # 因此改走 MoviePilot 开放平台 /storage/download 取实体字节。
+      # MP_API_KEY 用同目录 .env 注入（权限 600，切勿提交真实 token 到仓库）。
+      META_SYNC: "true"
+      META_REFRESH: "true"        # 新落盘 nfo/图片后追加一次 Default 刷新，让 Emby 读取本地元数据
+      META_SLEEP: "0.25"          # 下载间隔（秒），串行 + 限速规避 115 频率风控
+      META_MAX_MB: "30"           # 单个元数据文件大小上限
+      MP_API: "http://127.0.0.1:3000/api/v1"
+      MP_API_KEY: "${MP_API_KEY:-}"
+      MP_STORAGE: "u115"
+      MP_ALIST_PREFIX: "/🥝115网盘/115"
+      # 可选：把字幕也一并同步（与视频同 stem 时会自动跟随 strm 改名）
+      # META_EXTRA_EXT: ".srt,.ass,.ssa"
 
       # ---- 目录映射：加新目录就在这里加一条 ----
       # type 取 movie 或 tv；emby_path 必须是 Emby 媒体库已扫描的路径
