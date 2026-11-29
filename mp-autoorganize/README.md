@@ -243,7 +243,7 @@ MoviePilot 前面的 nginx 默认 600 秒读超时。大合集真实 move 超过
 | 真实整理 | `guard --yes` 真实 move（当时仍是单批提交）。nginx 600s 返回 504，但 MoviePilot 后端把文件全搬完。落盘复核：源目录残留 **0** 个视频，目标 `/影视库/电视剧/奇迹少女 (2015) {tmdbid=65334}/Season 01~06` 共 **156** 个，20s 后复采样增量 +0 |
 | 504 自愈 | 针对本次暴露的问题改为 `apply_batch_size=10` 分批提交，并以「目标是否落盘」为唯一事实来源；误判的 pending/seen/guard 状态已清理，history 补记完成 |
 | 生成 strm | strm-gen 1.1.11 生成 156 个干净 strm（`奇迹少女 (2015) - SxxEyy.strm`），**0** 个带 `{tmdbid=}` 或重复剧名；PRUNE 清掉 156 个旧失效 strm，电影库假电影条目 **0** |
-| Emby | Series「奇迹少女」`Id=5171405` 带 `Tmdb:65334`，`tvshow.nfo` 自动写入 `<uniqueid type="tmdb">65334</uniqueid>`，156 个 Episode 入库，假电影清零。图文元数据受环境限制，见下 |
+| Emby | Series「奇迹少女」`Id=5171405` 带 `Tmdb:65334`，`tvshow.nfo` 自动写入 `<uniqueid type="tmdb">65334</uniqueid>`，156 个 Episode 入库，假电影清零。当时的图文元数据受环境限制，**已于 2026-11-29 落地**，见下 |
 
 **这次暴露并修掉的两个真问题**：
 
@@ -254,26 +254,32 @@ MoviePilot 前面的 nginx 默认 600 秒读超时。大合集真实 move 超过
 备份：`/vol1/1000/docker/strm-gen/bak-fullchain-20261129102201`
 （160 个电影 strm + manifest + 156 条错误 Movie 记录），可回滚。
 
-**刮削图文为什么没落地（环境限制，不是链路 bug）**
+**刮削图文：当时的环境限制（已由本轮方案①解决）**
 
 实测 NAS 宿主机 `curl https://api.themoviedb.org/...` 返回 `000`（不通），
-只有 MoviePilot 容器走 `PROXY_HOST=http://192.168.0.4:7890` 才能连到 TMDB
-（返回 `401`，即缺 API key 但网络可达）。而「电视剧/每日更新」库的
-`LibraryOptions` 是 `MetadataSavers=['Nfo']`、`MetadataFetchers=None`、
-`EnableInternetProviders=None` —— **纯 nfo 驱动、不联网刮削**。
+只有 MoviePilot 容器走 `PROXY_HOST=http://192.168.0.4:7890` 才能连到 TMDB。
+而「电视剧/每日更新」库的 `LibraryOptions` 是 `MetadataSavers=['Nfo']`、
+`MetadataFetchers=None`、`EnableInternetProviders=None` —— **纯 nfo 驱动、不联网刮削**。
+所以当时 Emby 能靠 `{tmdbid=}` 认出 `Tmdb:65334`（身份前置），但 `tvshow.nfo`
+的 `<plot/>` 为空、无 `<thumb>`，分集显示「第 N 集」，`FullRefresh` 10 轮也无变化。
 
-因此 Emby 能靠目录名里的 `{tmdbid=}` 认出 `Tmdb:65334`（**身份前置已生效**），
-但 `tvshow.nfo` 的 `<plot/>` 为空、无 `<thumb>`，分集显示「第 N 集」；
-对该 Series 触发 `MetadataRefreshMode=FullRefresh` 10 轮也无变化。
+**2026-11-29 更新：图文已真实落地**（主仓库 v1.1.12 / v1.1.13 发布说明、
+`115-前置刮削与元数据同步实操验证报告.md`）：
 
-要把海报/简介/真实集名也前置，两条可行路径（需确认后实施）：
+1. 真实整理请求体带 `scrape=True`（`organizer.py` 的 `manual()`），MoviePilot 把
+   `tvshow.nfo` / `poster.jpg` / `fanart.jpg` / 分集 `.nfo` `.jpg` 写回 115；
+   4 条 u115 目录配置 `scraping=True` 已持久化到 `restore_config.py`。
+2. 115 CDN 对这些刮削上传的小文件返回 `403 no cookie`（视频直链 206 不受影响），
+   因此 strm-gen 1.1.12 改走 MoviePilot `POST /storage/download` + `X-API-KEY`
+   取实体字节，同步进 Emby 容器并纳入 manifest/PRUNE；1.1.13 修了「元数据已就位后
+   漏跑 Default 刷新导致 Series 建不出来」。
+3. 实测 5 部剧有主海报、简介、TMDB/IMDB/TVDB ID 与真实集名；
+   `PlaybackInfo` HTTP 200 + `SupportsDirectStream=True`，新剧直链 `206`。
 
-1. **打开 MoviePilot 整理时的 `scrape=True`**：`systemconfig.ScrapingSwitchs` 已配置
-   `movie_nfo/poster/backdrop/logo: missingOnly`，MoviePilot 走代理能访问 TMDB，
-   整理时会生成 nfo + 海报；再让 strm-gen 把 115 上的 nfo/图片一并同步进 Emby 容器。
-2. **给该 Emby 库启用在线抓取器 + 配 TMDB 代理**，让它自己拉图文。
-
-当前身份前置已保证 Emby **精确匹配到 TMDB 条目、不会刮错片**，只是图文为空。
+环境限制本身没变（NAS 直连 TMDB 不通、Emby 库仍是纯 NFO 驱动），
+但图文改由 MoviePilot 前置生成、strm-gen 搬进容器，不再需要 Emby 联网刮削。
+运维注意：Emby 的 `Scan media library` 若卡在同一进度，先
+`DELETE /ScheduledTasks/Running/{id}` 再做定向刷新，否则刷新请求会被吞。
 
 **遗留（不影响链路）**：
 
