@@ -190,14 +190,41 @@ Series（8 集 + 海报 + TMDb/IMDb/TVDB 三件套）。
 ### 命名格式在 `/config/app.env`，不在数据库
 
 改 `设定 → 重命名` 之类的地方没反应时，看 `/config/app.env` 的 `TV_RENAME_FORMAT`。
-它的优先级高于 `app.py` 里的默认值、也不在 `systemconfig` 表里。干净的写法：
+它的优先级高于 `app.py` 里的默认值、也不在 `systemconfig` 表里。当前推荐写法
+（`{tmdbid=}` 是「刮削前置」的关键，见文末「教父插件直接落库的兜底」）：
 
 ```
-TV_RENAME_FORMAT='{{title}}{% if year %} ({{year}}){% endif %}/Season {{(season|string).zfill(2)}}/{{title}} - {{season_episode}}{{fileExt}}'
+TV_RENAME_FORMAT='{{title}}{% if year %} ({{year}}){% endif %}{% if tmdbid %} {tmdbid={{tmdbid}}}{% endif %}/Season {{(season|string).zfill(2)}}/{{title}} - {{season_episode}}{{fileExt}}'
 ```
 
-默认模板会带 `{tmdbid=291507}` 后缀和一串 `1080p.Netflix.WEB-DL.H264.Atmos DDP 5.1`，
-Emby 会把整串当剧名显示。改完要重启 MoviePilot 才生效。
+目录名里的 `{tmdbid=}` 让 Emby 直接按 ID 拉元数据；**不要**把 `1080p.Netflix.WEB-DL...`
+这类来源串写进剧名，也别加 `{{episode_title}}`（TMDB 中文集名大量缺失，会被填成
+「第 1 集」）。单集 strm 文件名由 strm-gen 1.1.11 负责保持干净，不会带 `{tmdbid=}`。
+改完要重启 MoviePilot 才生效；配置可用 `strm-conventions/restore_config.py --apply` 恢复。
+
+### v1.1.11：带 `{tmdbid=}` 的剧集目录名不再污染单集 strm 文件名
+
+「刮削前置」把 TMDB ID 写进了一级目录名（`奇迹少女 (2015) {tmdbid=65334}`），
+但 strm-gen 拼单集文件名时直接拿整个目录名做前缀，又因年份括号后面还跟着
+`{tmdbid=}`，令 1.1.9 的剥离正则（锚定结尾 `$`）失效，剧名没被剥掉：
+
+```
+/media/每日更新/电视剧/奇迹少女 (2015) {tmdbid=65334}/Season 3/
+    奇迹少女 (2015) {tmdbid=65334} - S03E11 - 奇迹少女 - S03E11.strm
+```
+
+Emby 把这一整串当集标题，单集元数据（真实集名、剧照）刮不下来。
+
+修法：
+
+- 新增 `_file_series()`，只剥掉目录名**结尾的 `{k=v}` 标记**用于拼文件名，
+  得到干净的 `奇迹少女 (2015) - S03E11.strm`；**目录名本身保持不变**，
+  Emby 仍靠它认 `Tmdb:65334`。
+- `_tidy_ep_title()` 先剥花括号标记、再剥年份括号，剧名能正确对齐、不再重复。
+- 不带花括号标记的存量目录名（如 `黑色五叶草 (2017)`）**原样返回**，
+  避免全库 strm 改名触发 `PRUNE_MAX_PERCENT` 安全阀、造成新旧并存。
+
+配套单测 11/11 通过，覆盖新旧目录名、多标记、6 部存量剧的文件名回归。
 
 ### v1.1.10：电影直接放一级目录时拿文件名当目录名
 
@@ -406,3 +433,26 @@ docker build -t strm-gen:local .
 两个工具包都只提供脱敏的 `config.example.json`。真实 `config.json` / `secrets.env`
 含明文凭证，已被 `.gitignore` 忽略，部署时按各自 README 的「首次部署」小节生成，
 不要提交到仓库。
+
+### 教父插件直接落库的兜底（2026-11-29）
+
+`godfather_subscribe` 的 `auto_classify` 用正则猜媒体类型、不查 TMDB，且**直接把资源
+离线到 `/影视库/电影` 或 `/影视库/电视剧`**，绕过 `mp-autoorganize` 的 inbox。
+猜错时（如 156 集《瓢虫少女 第一季》被判成电影）会得到「错误库 + 原始乱码目录名 +
+无重命名」，strm-gen 再按电影映射直接生成 156 个无元数据的 Movie。
+
+现在不依赖插件分类正确，靠下游三处兜底：
+
+1. **MoviePilot 目录配置加 2 条纠错项**：`115纠错-TV源电影库`（源电影库→目标电视剧库）、
+   `115纠错-MOVIE源剧库`（反向）。否则 MoviePilot 会报「未找到有效的媒体库目录」。
+2. **剧集命名模板带 `{tmdbid={{tmdbid}}}`**：整理出的目录名形如
+   `奇迹少女 (2015) {tmdbid=65334}`。strm-gen 照抄进 strm 路径，Emby 扫到后按 ID
+   直接拉元数据——**刮削身份在重命名时就固化进路径**。
+3. **`mp-autoorganize guard` 巡检**：每轮扫两个媒体库一级目录，取少量样本调
+   MoviePilot 预览，目标库 ≠ 源库就自动搬到正确的库；同库但只是命名不规范的
+   只报告不自动动，避免误伤旧模板存量。
+
+大合集（>100 集）真实 move 会超过 nginx 600s 读超时返回 504，但 MoviePilot 后端
+仍在继续搬。整理器因此按 `apply_batch_size=10` 分批提交，并最终以「115 上目标文件
+是否真的落盘」为唯一事实来源，不盲信 HTTP 响应。详见
+[`mp-autoorganize/README.md`](mp-autoorganize/README.md) 设计原则第 7 条。

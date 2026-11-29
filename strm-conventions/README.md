@@ -3,7 +3,7 @@
 把 115 网盘里「能播但命名一塌糊涂」的影视，整理成 Emby 标准结构，并让 strm-gen 和 Emby 自动跟上。
 
 ```
-/影视库/电视剧/剧名 (年份)/Season 01/剧名 - S01E01.mkv
+/影视库/电视剧/剧名 (年份) {tmdbid=xxx}/Season 01/剧名 - S01E01.mkv
 ```
 
 实测覆盖的三种烂结构都能处理：
@@ -59,17 +59,33 @@ docker restart moviepilot-v3
 
 | 配置 | 落点 | 存活范围 |
 |---|---|---|
-| 目录配置「115电视剧」 | postgres 数据卷 `systemconfig.Directories` | 容器重建、重启都不丢；删库会丢 |
+| 目录配置（3 条，见下） | postgres 数据卷 `systemconfig.Directories` | 容器重建、重启都不丢；删库会丢 |
 | `TV_RENAME_FORMAT` | `/vol1/1000/docker/moviepilot/config/app.env`（宿主 bind mount） | 容器重建不丢；换配置目录会丢 |
 
-命名模板：
+**目录配置共 3 条**，`restore_config.py` 一次写齐：
+
+| 名称 | 媒体类型 | 源目录 → 目标目录 | 作用 |
+|---|---|---|---|
+| `115电视剧` | 电视剧 | `/影视库/电视剧` → `/影视库/电视剧` | 剧集原地规范整理 |
+| `115纠错-TV源电影库` | 电视剧 | `/影视库/电影/` → `/影视库/电视剧/` | **源被放错到电影库、但 TMDB 判为电视剧**时能搬正 |
+| `115纠错-MOVIE源剧库` | 电影 | `/影视库/电视剧/` → `/影视库/电影/` | 反向错配也能搬正 |
+
+后两条是「类型错配纠正」的关键。教父资源转存插件用正则猜类型（不查 TMDB），
+把剧集《瓢虫少女 第一季》判成电影、直接落到 `/影视库/电影/` 就是典型场景。
+没有这两条，MoviePilot 会报 `未找到有效的媒体库目录，无法整理文件`，
+因为「源在电影库、识别为电视剧」找不到匹配的目录配置。
+
+命名模板（剧集目录名带 `{tmdbid=}`，把刮削身份前置到重命名）：
 
 ```
-{{title}}{% if year %} ({{year}}){% endif %}/Season {{(season|string).zfill(2)}}/{{title}} - {{season_episode}}{{fileExt}}
+{{title}}{% if year %} ({{year}}){% endif %}{% if tmdbid %} {tmdbid={{tmdbid}}}{% endif %}/Season {{(season|string).zfill(2)}}/{{title}} - {{season_episode}}{{fileExt}}
 ```
 
 > ⚠ 不要加 `{{episode_title}}`。TMDB 中文集名大量缺失，真实执行时会被填成「第 1 集」，
 > 比不带标题更难看。单集标题交给 Emby 自己刮削显示。
+>
+> 目录名里的 `{tmdbid=xxx}` 会被 strm-gen 原样照抄进 strm 路径，Emby 扫到后
+> 直接按 TMDB ID 拉元数据（海报、简介、演员），不用靠片名猜——这就是「刮削前置」。
 
 ---
 
@@ -149,7 +165,7 @@ docker restart moviepilot-v3
 
 | 老方案的风险 | 现在的处理 |
 |---|---|
-| 改媒体库路径 → 撞 `PRUNE_MAX_PERCENT=50`、新旧 strm 并存 | 只盯 inbox（`/最近接收`、`/转存`），搬出去只产生「新增」，不判「删除」 |
+| 改媒体库路径 → 撞 `PRUNE_MAX_PERCENT=50`、新旧 strm 并存 | inbox 优先（`/最近接收`、`/转存`），搬出去只产生「新增」；媒体库巡检只自动纠正「放错库」的类型错配 |
 | 识别错就移错位置，115 move 不留副本 | 识别结果必须收敛到同一部片子；分裂直接拒绝进 pending，文件留原地 |
 | 转存到一半就被整理 | 两跳确认：大小/时间不变且静置 180s 才动手 |
 | 时序对不齐、`rebuild_strm.sh` 要人工收尾 | 整理完自动 POST strm-gen `/refresh`，随后自动触发 Emby 扫库刮削 |
@@ -158,7 +174,10 @@ docker restart moviepilot-v3
 
 识别失败不会删文件、不会硬猜名字，按 1h / 6h / 24h / 7d 退避重试。
 
-**分工**：`mp-autoorganize/` 负责「新转存进来的东西」的增量自动化；
+**分工**：`mp-autoorganize/` 负责「新转存进来的东西」的增量自动化，
+除了盯 inbox，还会巡检两个媒体库的一级目录（guard）：教父插件等把资源
+**直接落进媒体库、没经过 inbox** 时，用 MoviePilot/TMDB 预览判断真实类型，
+目标库与源库不一致就自动搬到正确的库并规范命名，然后触发 strm 刷新。
 `strm-conventions/` 这套工具保留给**存量治理**（一次性整理已有的烂命名剧、
 重建 strm、恢复目录配置与模板）。存量治理仍建议一部一部来，因为动的是媒体库，
 会触发 PRUNE。

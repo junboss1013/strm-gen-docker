@@ -20,7 +20,11 @@
   "max_items_per_tick": 3,
   "tick_seconds": 120,
   "preview_timeout": 420,
-  "apply_timeout": 2400,
+  "apply_timeout": 600,
+  "apply_batch_size": 10,
+  "guard_enabled": true,
+  "guard_max_per_tick": 1,
+  "guard_preview_timeout": 240,
   "apply": false,
   "strm_webhook": {
     "url": "http://127.0.0.1:5679/refresh",

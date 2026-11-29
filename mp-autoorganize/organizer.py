@@ -4,19 +4,21 @@
 mp-autoorganize —— 115 转存影视全自动整理器
 
 链路：
-    115 inbox（/最近接收、/转存）
-        → MoviePilot 识别（判电影/电视剧）
-        → 按规范重命名并 move 到 /影视库/电影 或 /影视库/电视剧
+    115 转存落点（inbox，或教父插件直接落进 /影视库/电影、/影视库/电视剧）
+        → MoviePilot + TMDB 识别（判电影/电视剧，拿到 tmdbid）
+        → 按规范重命名并 move 到正确的库，目录名带 {tmdbid=xxx}
         → 触发 strm-gen 刷新，生成 strm
-        → Emby 扫库刮削
+        → Emby 扫库，按路径里的 tmdbid 直接刮削
 
 设计原则：
-  1. 只处理 inbox，不动媒体库。媒体库的路径变化会让 strm-gen 触发 PRUNE，
-     而 inbox 不在 strm-gen 的 MAPPINGS 里，搬出去只会产生「新增」，不会被判「删除」。
-  2. 两跳确认。文件第一次出现只记快照，第二次大小与修改时间都没变、且静置超过
+  1. inbox 优先。inbox 不在 strm-gen 的 MAPPINGS 里，搬出去只产生「新增」。
+  2. 媒体库巡检（guard）只自动纠正「类型错配」——目标库与源库不一致时，
+     说明资源被放错了库（教父插件按正则猜类型的典型错误），交给 MoviePilot 搬正。
+     同库但命名不规范的只报告不自动动，避免误伤按旧模板整理的存量。
+  3. 两跳确认。文件第一次出现只记快照，第二次大小与修改时间都没变、且静置超过
      settle_seconds 才动手，避免整理到转存到一半的文件。
-  3. 识别失败不动文件。留原地进 pending，绝不猜名字硬搬。
-  4. 每次最多处理 max_items_per_tick 个条目，防止一次涌入把 MoviePilot 打满。
+  4. 识别失败不动文件。留原地进 pending，绝不猜名字硬搬。
+  5. 每次最多处理 max_items_per_tick / guard_max_per_tick 个条目，防止打满 MoviePilot。
 
 用法：
     ./organizer.py scan                 # 只列 inbox 里的候选（不识别、不移动）
@@ -33,6 +35,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import time
@@ -218,10 +221,14 @@ class Organizer:
         self.apply = cfg.get("apply", False) if apply is None else apply
         self.seen = load_json("seen.json", {})
         self.pending = load_json("pending.json", {})
+        self.guard = load_json("guard.json", {})
         self.settle = int(cfg.get("settle_seconds", 180))
         self.min_size = int(cfg.get("min_size_mb", 30)) * 1024 * 1024
         self.max_items = int(cfg.get("max_items_per_tick", 3))
         self.depth = int(cfg.get("scan_depth", 2))
+        # 媒体库巡检（接住教父插件等「直接落库」的转存）
+        self.guard_enabled = bool(cfg.get("guard_enabled", True))
+        self.guard_max = int(cfg.get("guard_max_per_tick", 1))
 
     # -- 候选
     def is_junk(self, name):
@@ -387,34 +394,47 @@ class Organizer:
                     "target": (ok[0].get("target") or "")}
 
         t0 = time.time()
-        try:
-            res = self.mp.manual(files, False, timeout=int(self.cfg.get("apply_timeout", 2400)))
-        except Exception as e:
-            return self._fail(item, "执行异常：%s" % e)
+        # 大合集一次性提交会被 nginx 600s 网关超时掐断（504），而后端往往仍在搬。
+        # 因此按批提交，每批控制在超时以内；最终以「目标是否真的落盘」为唯一事实来源。
+        batch = max(1, int(self.cfg.get("apply_batch_size", 10)))
+        apply_timeout = int(self.cfg.get("apply_timeout", 600))
+        res_items, errs = [], []
+        for i in range(0, len(files), batch):
+            chunk = files[i:i + batch]
+            try:
+                r = self.mp.manual(chunk, False, timeout=apply_timeout)
+                res_items.extend([x for x in ((r.get("data") or {}).get("items") or [])
+                                  if x.get("success")])
+            except Exception as e:
+                errs.append(str(e)[:120])
+                log.warning("整理批次 %d-%d 请求异常（稍后以落盘复核）：%s",
+                            i + 1, i + len(chunk), e)
 
-        # MoviePilot 的 success 字段在「部分文件失败」时也是 false，
-        # 但成功的文件其实已经搬走了。所以按 items 逐条判断，再看目标是否真的存在。
-        done = [x for x in ((res.get("data") or {}).get("items") or []) if x.get("success")]
-        if not done:
-            return self._fail(item, "执行失败：%s" % (res.get("message") or "未知"))
+        # 预览阶段已经拿到每个文件的预期目标；无论 HTTP 响应如何，都据此复核落盘。
+        # 这样即使 504 / 连接被掐断，只要 MoviePilot 后端把文件搬完了，也不会误判成失败。
+        existed = self.verify(ok)
+        if existed == 0 and not res_items:
+            return self._fail(item, "执行失败（目标 0 落盘）：%s" %
+                              ("；".join(errs[:2]) or "无成功项"))
+        if errs:
+            log.warning("有 %d 个批次请求异常，但目标已落盘 %d/%d，按完成处理",
+                        len(errs), existed, len(ok))
 
-        existed = self.verify(done)
-        partial = len(done) < len(ok) or existed < len(done)
-        log.info("[完成] %s：搬走 %d/%d，目标已确认 %d，用时 %.0fs",
-                 nm, len(done), len(ok), existed, time.time() - t0)
-        if res.get("message"):
-            log.debug("MoviePilot 附注：%s", str(res.get("message"))[:200])
+        partial = existed < len(ok)
+        log.info("[完成] %s：目标落盘 %d/%d，用时 %.0fs%s",
+                 nm, existed, len(ok), time.time() - t0,
+                 "（部分完成，下轮续搬）" if partial else "")
 
         rec = {
             "status": "done", "at": time.time(), "sig": [item.get("size"), item.get("mtime")],
-            "kind": kind, "files": len(done), "expected": len(ok),
-            "target": (done[0].get("target") if done else ""), "partial": partial,
+            "kind": kind, "files": existed, "expected": len(ok),
+            "target": (ok[0].get("target") if ok else ""), "partial": partial,
         }
         self.seen[p] = rec
         self.pending.pop(p, None)
         append_history({
             "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "source": p, "kind": kind, "files": len(done),
+            "source": p, "kind": kind, "files": existed,
             "expected": len(ok), "partial": partial,
             "target": rec["target"], "seconds": round(time.time() - t0, 1),
         })
@@ -563,6 +583,138 @@ class Organizer:
                     out.append(self._fi(cur + "/" + nm))
         return out
 
+    # -- 媒体库巡检（接住「插件/手动直接落库」的转存）
+    def guard_dirs(self):
+        """列出电影库、电视剧库的一级子目录。"""
+        libs = self.cfg.get("libraries") or {}
+        out = []
+        for kind in ("movie", "tv"):
+            root = libs.get(kind)
+            if not root:
+                continue
+            try:
+                entries = self.mp.ls(root)
+            except Exception as e:
+                log.warning("巡检 %s 失败：%s", root, e)
+                continue
+            for e in entries:
+                nm = e.get("name") or ""
+                if e.get("type") != "dir" or not nm or nm.startswith("."):
+                    continue
+                out.append({
+                    "path": root.rstrip("/") + "/" + nm,
+                    "root": root.rstrip("/"),
+                    "kind": kind, "name": nm,
+                    "sig": [nm, int(e.get("size") or 0), e.get("modify_time") or 0],
+                })
+        return out
+
+    def guard_videos(self, path, limit=6):
+        """取少量样本视频（最多 3 层），够判定类型与命名即可，不扫全库。"""
+        out, stack, budget = [], [(path, 0)], [24]
+        while stack and budget[0] > 0 and len(out) < limit:
+            cur, d = stack.pop()
+            try:
+                entries = self.mp.ls(cur)
+            except Exception:
+                continue
+            budget[0] -= 1
+            for e in entries:
+                nm = e.get("name") or ""
+                if e.get("type") == "file" and ext_of(nm) in VIDEO_EXT and not self.is_junk(nm):
+                    out.append(cur + "/" + nm)
+                elif e.get("type") == "dir" and d < 3:
+                    stack.append((cur + "/" + nm, d + 1))
+        return out[:limit]
+
+    def guard_verdict(self, d):
+        """用样本 preview 判定一级目录是否需要纠正。
+
+        判定完全以 MoviePilot 给出的目标路径为准，不靠文件名猜：
+          - 目标库 ≠ 源库  → fix（类型错配，典型就是剧集被插件放进电影库），自动整理
+          - 目标仍在原目录 → ok（已规范），跳过
+          - 同库但换了目录名 → suspect（命名不规范），只报告不自动动，避免误伤存量
+
+        返回 (verdict, reason, target_example)
+        """
+        if "{tmdbid=" in d["name"]:
+            return ("ok", "目录名已带 TMDB ID（本方案整理产出）", "")
+        vids = self.guard_videos(d["path"])
+        if not vids:
+            return ("ok", "目录内无视频", "")
+        try:
+            pre = self.mp.manual([self._fi(p) for p in vids], True,
+                                 timeout=int(self.cfg.get("guard_preview_timeout", 240)))
+        except Exception as e:
+            return ("ok", "样本预览异常，本轮跳过：%s" % e, "")
+        ok = [x for x in ((pre.get("data") or {}).get("items") or []) if x.get("success")]
+        if not ok:
+            return ("ok", "样本无可整理目标（已规范或 TMDB 未识别）", "")
+
+        targets = [x.get("target") or "" for x in ok]
+        tgt_libs = {"/".join(t.split("/")[:3]) for t in targets if t}
+        src_lib = d["root"]
+        if tgt_libs and tgt_libs != {src_lib}:
+            return ("fix", "类型错配：目标库 %s ≠ 源库 %s" %
+                    (",".join(sorted(tgt_libs)), src_lib), targets[0])
+        if all(t.startswith(d["path"] + "/") for t in targets):
+            return ("ok", "目标仍在原目录（已规范）", targets[0])
+        return ("suspect", "同库但目标换了目录名（疑似命名不规范，仅报告）", targets[0])
+
+    def guard_tick(self, dry=False):
+        """每轮巡检一次，自动纠正「放错库」的资源。返回处理成功的条目数。"""
+        if not self.guard_enabled:
+            return 0
+        t0 = time.time()
+        dirs = self.guard_dirs()
+        fresh, fixes = 0, []
+        for d in dirs:
+            rec = self.guard.get(d["path"]) or {}
+            if rec.get("sig") == d["sig"]:
+                # 上次判定要纠正、但还没真正处理过 → 本轮继续（预览后可直接真执行）
+                if rec.get("verdict") == "fix" and not rec.get("handled"):
+                    fixes.append(d)
+                continue
+            verdict, why, target = self.guard_verdict(d)
+            fresh += 1
+            self.guard[d["path"]] = {
+                "sig": d["sig"], "verdict": verdict, "reason": why,
+                "target": target, "at": time.time(),
+            }
+            if verdict == "fix":
+                log.info("[巡检] 需纠正 %s —— %s → %s", d["path"], why, target)
+                fixes.append(d)
+            elif verdict == "suspect":
+                log.warning("[巡检] 疑似不规范（仅报告）%s —— %s → %s", d["path"], why, target)
+            else:
+                log.debug("[巡检] 跳过 %s：%s", d["path"], why)
+        save_json("guard.json", self.guard)
+        log.info("[巡检] %d 个一级目录，新判定 %d 个，需纠正 %d 个，耗时 %.0fs",
+                 len(dirs), fresh, len(fixes), time.time() - t0)
+
+        done = 0
+        for d in fixes[: self.guard_max]:
+            n, sz, _ = self.inspect(d["path"], "dir", [40])
+            if n == 0:
+                continue
+            item = {"path": d["path"], "name": d["name"], "type": "dir",
+                    "size": sz or d["sig"][1], "mtime": d["sig"][2], "videos": n}
+            r = self.process(item, dry=dry)
+            if r and r.get("status") in ("done", "planned"):
+                done += 1
+                if r.get("status") == "done" and not dry and self.apply:
+                    self.guard[d["path"]]["handled"] = True
+                else:
+                    # 只预览、或未开 apply：不算处理完，下轮重新判定
+                    self.guard[d["path"]].pop("sig", None)
+            else:
+                # 失败时清掉签名，下一轮重新判定重试
+                self.guard[d["path"]].pop("sig", None)
+                save_json("guard.json", self.guard)
+        if done:
+            save_json("guard.json", self.guard)
+        return done
+
     # -- 存量治理：直接处理指定路径
     def adopt(self, path, dry=True):
         """把任意路径当作待整理条目处理一次（用于治理媒体库里已有的不规范结构）。"""
@@ -623,8 +775,15 @@ class Organizer:
             if r and r.get("status") in ("done", "planned"):
                 done += 1
 
+        # 媒体库巡检：接住教父插件等「直接落库、不经过 inbox」的转存
+        try:
+            done += self.guard_tick(dry=dry)
+        except Exception as e:
+            log.exception("媒体库巡检异常：%s", e)
+
         save_json("seen.json", self.seen)
         save_json("pending.json", self.pending)
+        save_json("guard.json", self.guard)
         if done and not dry and self.apply:
             self.trigger_strm(done)
         log.info("---- 本轮结束：处理 %d 个，用时 %.1fs ----", done, time.time() - t0)
@@ -696,6 +855,9 @@ def main():
     sub.add_parser("preview", help="识别并打印计划，不移动")
     sub.add_parser("status", help="查看历史与待处理")
 
+    p_guard = sub.add_parser("guard", help="巡检媒体库，纠正放错库/未规范的转存")
+    p_guard.add_argument("--yes", action="store_true", help="真动，默认只预览")
+
     p_run = sub.add_parser("run", help="跑一轮")
     p_run.add_argument("--once", action="store_true")
     p_run.add_argument("--yes", action="store_true", help="本轮强制真动")
@@ -718,6 +880,18 @@ def main():
         return
     if a.cmd == "status":
         cmd_status(Organizer(cfg))
+        return
+    if a.cmd == "guard":
+        lock = lock_or_exit()
+        org = Organizer(cfg, apply=a.yes)
+        org.mp.login()
+        n = org.guard_tick(dry=not a.yes)
+        save_json("seen.json", org.seen)
+        save_json("pending.json", org.pending)
+        save_json("guard.json", org.guard)
+        print("\n巡检处理：%d 个" % n)
+        if n and org.apply:
+            org.trigger_strm(n)
         return
     if a.cmd == "adopt":
         lock = lock_or_exit()

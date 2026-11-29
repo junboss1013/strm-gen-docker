@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-把「115 电视剧原地整理」的配置写回 MoviePilot，保证重建容器后仍在。
+把「115 影视全自动整理」的配置写回 MoviePilot，保证重建容器后仍在。
 
 会持久化两处：
-  1) systemconfig.Directories —— 追加/更新名为「115电视剧」的目录条目
-  2) /config/app.env 的 TV_RENAME_FORMAT —— Emby 规范命名模板
+  1) systemconfig.Directories
+     - 115电视剧：剧集原地整理
+     - 115纠错-TV源电影库：源在电影库但 TMDB 判为电视剧 → 搬到电视剧库
+     - 115纠错-MOVIE源剧库：源在电视剧库但 TMDB 判为电影 → 搬到电影库
+     这两条是「类型错配纠正」的关键：教父插件按正则猜类型猜错时，
+     MoviePilot 仍能用 TMDB 结果把资源搬到正确的库。
+  2) /config/app.env 的 TV_RENAME_FORMAT
+     剧集目录名带 {tmdbid=xxx}，Emby 扫到即可按 ID 直接刮削，
+     等于把刮削前置到「重命名」这一步。
 
 用法：
     ./restore_config.py --check    # 只检查现状，不写入
@@ -19,7 +26,6 @@
 
 import argparse
 import json
-import os
 import subprocess
 import sys
 
@@ -29,32 +35,42 @@ APP_ENV = "/config/app.env"
 
 TV_RENAME_FORMAT = (
     "TV_RENAME_FORMAT='{{title}}{% if year %} ({{year}}){% endif %}"
+    "{% if tmdbid %} {tmdbid={{tmdbid}}}{% endif %}"
     "/Season {{(season|string).zfill(2)}}"
     "/{{title}} - {{season_episode}}{{fileExt}}'"
 )
 
-DIRECTORY_ENTRY = {
-    "name": "115电视剧",
-    "notify": False,
-    "storage": "u115",
-    "priority": 2,
-    "renaming": True,
-    "scraping": False,
-    "media_type": "电视剧",
-    "library_path": "/影视库/电视剧",
-    "monitor_mode": "fast",
-    "monitor_type": "monitor",
-    "download_path": "/影视库/电视剧",
-    "transfer_type": "move",
-    "media_category": None,
-    "overwrite_mode": "never",
-    "library_storage": "u115",
-    "media_category_id": None,
-    "library_type_folder": False,
-    "download_type_folder": False,
-    "library_category_folder": False,
-    "download_category_folder": False,
-}
+
+def _entry(name, priority, media_type, download_path, library_path):
+    return {
+        "name": name,
+        "notify": True,
+        "storage": "u115",
+        "priority": priority,
+        "renaming": True,
+        "scraping": False,
+        "media_type": media_type,
+        "library_path": library_path,
+        "monitor_mode": "fast",
+        "monitor_type": "monitor",
+        "download_path": download_path,
+        "transfer_type": "move",
+        "media_category": None,
+        "overwrite_mode": "never",
+        "library_storage": "u115",
+        "media_category_id": None,
+        "library_type_folder": False,
+        "download_type_folder": False,
+        "library_category_folder": False,
+        "download_category_folder": False,
+    }
+
+
+DIRECTORY_ENTRIES = [
+    _entry("115电视剧", 1, "电视剧", "/影视库/电视剧", "/影视库/电视剧"),
+    _entry("115纠错-TV源电影库", 4, "电视剧", "/影视库/电影/", "/影视库/电视剧/"),
+    _entry("115纠错-MOVIE源剧库", 5, "电影", "/影视库/电视剧/", "/影视库/电影/"),
+]
 
 
 def sh(cmd, check=True):
@@ -73,42 +89,46 @@ def read_directories():
 
 
 def current_rename_format():
-    out = sh(f"docker exec {MP_CONTAINER} sh -c \"grep '^TV_RENAME_FORMAT=' {APP_ENV}\"", check=False)
-    return out
+    return sh(f"docker exec {MP_CONTAINER} sh -c \"grep '^TV_RENAME_FORMAT=' {APP_ENV}\"",
+              check=False)
 
 
 def check():
     dirs = read_directories()
-    hit = [d for d in dirs if d.get("name") == DIRECTORY_ENTRY["name"]]
+    by_name = {d.get("name"): d for d in dirs}
     print("=== 目录配置 ===")
-    if hit:
-        d = hit[0]
-        print(f"  ✓ 已存在「{d['name']}」：{d['storage']} {d['download_path']} → {d['library_path']} ({d['transfer_type']})")
-        drift = {k: (d.get(k), v) for k, v in DIRECTORY_ENTRY.items() if d.get(k) != v}
-        print("  " + ("✓ 与标准一致" if not drift else f"⚠ 有偏差：{drift}"))
-    else:
-        print(f"  ✗ 缺少「{DIRECTORY_ENTRY['name']}」")
+    for std in DIRECTORY_ENTRIES:
+        d = by_name.get(std["name"])
+        if not d:
+            print(f"  ✗ 缺少「{std['name']}」")
+            continue
+        drift = {k: (d.get(k), v) for k, v in std.items() if d.get(k) != v}
+        print(f"  {'✓' if not drift else '⚠'} {std['name']}: {d.get('download_path')} → {d.get('library_path')}")
+        if drift:
+            print(f"      偏差：{drift}")
     print(f"  当前共 {len(dirs)} 条目录配置")
 
     print("\n=== 重命名模板 ===")
     cur = current_rename_format()
     print(f"  当前：{cur or '(未设置)'}")
-    print("  " + ("✓ 已是规范模板" if cur == TV_RENAME_FORMAT else "⚠ 与标准不同"))
+    print("  " + ("✓ 已是规范模板（带 tmdbid）" if cur == TV_RENAME_FORMAT else "⚠ 与标准不同"))
 
 
 def apply():
     dirs = read_directories()
-    idx = next((i for i, d in enumerate(dirs) if d.get("name") == DIRECTORY_ENTRY["name"]), None)
-    if idx is None:
-        dirs.append(DIRECTORY_ENTRY)
-        action = "追加"
-    else:
-        dirs[idx] = DIRECTORY_ENTRY
-        action = "更新"
+    for std in DIRECTORY_ENTRIES:
+        idx = next((i for i, d in enumerate(dirs) if d.get("name") == std["name"]), None)
+        if idx is None:
+            dirs.append(std)
+            action = "追加"
+        else:
+            dirs[idx] = std
+            action = "更新"
+        print(f"✓ 目录配置 {action}「{std['name']}」")
     payload = json.dumps(dirs, ensure_ascii=False).replace("'", "''")
     sql = f"update systemconfig set value = '{payload}'::json where key='Directories'"
     sh(f"docker exec {PG_CONTAINER} psql -U moviepilot -d moviepilot -c \"{sql}\"")
-    print(f"✓ 目录配置已{action}（共 {len(dirs)} 条）")
+    print(f"  共 {len(dirs)} 条目录配置")
 
     # 改 app.env 用容器内 python，避免 shell 吃掉花括号
     code = (
@@ -119,7 +139,7 @@ def apply():
         "lines=open(p,encoding='utf-8').read().splitlines()\n"
         "out=[new if l.startswith('TV_RENAME_FORMAT=') else l for l in lines]\n"
         "open(p,'w',encoding='utf-8').write('\\n'.join(out)+'\\n')\n"
-        "print([l for l in out if l.startswith('TV_RENAME_FORMAT=')][0][:120])\n"
+        "print([l for l in out if l.startswith('TV_RENAME_FORMAT=')][0][:140])\n"
     )
     b64 = subprocess.run(
         ["python3", "-c", "import base64,sys;print(base64.b64encode(sys.stdin.read().encode()).decode())"],

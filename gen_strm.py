@@ -261,6 +261,20 @@ def safe_filename(name, limit=220):
     return "".join(out) + ext
 
 
+def _file_series(series):
+    """用于拼单集 strm 文件名的剧名。
+
+    本方案整理出的一级目录名带刮削标记，如「奇迹少女 (2015) {tmdbid=65334}」——
+    标记留在目录名里给 Emby 认 Series 身份，但不能混进每一集的文件名，否则会拼出
+    「...(2015) {tmdbid=65334} - S03E11 - 奇迹少女 - S03E11」这种重复名（1.1.11 修复）。
+    不带花括号标记的存量目录名原样返回，避免触发全库 strm 改名、撞 PRUNE 安全阀。
+    """
+    s = series or ""
+    if "{" not in s:
+        return s
+    return re.sub(r"(?:\s*\{[^{}]*\})+\s*$", "", s).strip() or s
+
+
 def _tidy_ep_title(title, series, season=None, ep=None):
     """单集标题：去广告、去与文件名重复的信息。"""
     t = strip_ads(title)
@@ -268,11 +282,13 @@ def _tidy_ep_title(title, series, season=None, ep=None):
         return ""
     if t == series:
         return ""
-    # 标题里常重复剧名。文件名里的剧名通常不带年份，而 series 带「(2026)」，
-    # 直接 startswith 会匹配不上（例如「青春共体 - S01E01」对「青春共体 (2026)」），
-    # 于是整段被当成标题，拼出「剧名 (2026) - S01E01 - 剧名 - S01E01」的冗余名。
-    base_series = re.sub(r"\s*[(\[]\s*(?:19|20)\d{2}\s*[)\]]\s*$", "", series or "").strip()
-    for cand in (series, base_series):
+    # 标题里常重复剧名。文件名里的剧名通常不带年份/tmdbid 标记，而 series 带
+    # 「(2026)」「{tmdbid=65334}」，直接 startswith 会匹配不上，于是整段被当成标题，
+    # 拼出「剧名 (2026) - S01E01 - 剧名 - S01E01」的冗余名（1.1.9 / 1.1.11 修复）。
+    # 先剥掉结尾的 {k=v} 标记，再剥年份括号，得到可与文件名对齐的裸剧名。
+    bare = re.sub(r"(?:\s*\{[^{}]*\})+\s*$", "", series or "").strip()
+    base_series = re.sub(r"\s*[(\[]\s*(?:19|20)\d{2}\s*[)\]]\s*$", "", bare).strip()
+    for cand in (series, bare, base_series):
         if cand and t.startswith(cand):
             t = t[len(cand):].strip(" -_.·")
             break
@@ -365,7 +381,7 @@ def process(cfg, mapping, root):
             ed = os.path.join(out, series, f"Season {season}")
             os.makedirs(ed, exist_ok=True)
             ep_title = _tidy_ep_title(os.path.splitext(name)[0], series, season, ep)
-            base = f"{series} - S{season:02d}E{ep:02d}"
+            base = f"{_file_series(series)} - S{season:02d}E{ep:02d}"
             if ep_title:
                 base += f" - {ep_title}"
             sp = os.path.join(ed, safe_filename(base + ".strm"))
@@ -385,7 +401,7 @@ def process(cfg, mapping, root):
         ed = os.path.join(out, series, f"Season {season}")
         os.makedirs(ed, exist_ok=True)
         ep_title = _tidy_ep_title(os.path.splitext(name)[0], series, season, ep)
-        base = f"{series} - S{season:02d}E{ep:02d}"
+        base = f"{_file_series(series)} - S{season:02d}E{ep:02d}"
         if ep_title:
             base += f" - {ep_title}"
         sp = os.path.join(ed, safe_filename(base + ".strm"))
