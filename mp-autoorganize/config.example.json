@@ -6,6 +6,7 @@
   },
   "storage": "u115",
   "target_storage": "u115",
+  "_comment_1": "v1.1.15: suspect_auto_fix=true 让同库换名且能 preview 出带 {tmdbid=} 规范目标的目录(典型是电影)自动补齐整理；目标目录已存在则跳过，避免重复入库。AI_AGENT_RETRY_TRANSFER 建议在 MoviePilot app.env 设为 False，避免已入库文件被二次重试。115 目录 overwrite_mode 建议 latest 代替 never。",
   "inbox": [
     "/最近接收",
     "/转存"
@@ -28,6 +29,7 @@
   "guard_preview_timeout": 240,
   "junk_cleanup_enabled": true,
   "junk_max_mb": 5,
+  "suspect_auto_fix": true,
   "apply": false,
   "strm_webhook": {
     "url": "http://127.0.0.1:5679/refresh",

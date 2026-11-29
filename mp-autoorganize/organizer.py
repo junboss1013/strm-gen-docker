@@ -727,6 +727,25 @@ class Organizer:
                     (",".join(sorted(tgt_libs)), src_lib), targets[0])
         if all(t.startswith(d["path"] + "/") for t in targets):
             return ("ok", "目标仍在原目录（已规范）", targets[0])
+
+        # 同库但换了目录名。1.1.15 起区分两种情况：
+        #   (1) 目标文件名带 {tmdbid=}：这正是「教父插件转存后没被整理」的典型
+        #       ——MoviePilot 已识别出规范目标，只是没人执行 move。电影全部卡在这里
+        #       （电视剧靠插件 settlement 自动整理了，电影没有），必须自动 fix 补齐。
+        #       用「目标首段目录」是否已存在来兜底：已存在说明整理过，跳过避免重复入库。
+        #   (2) 目标不带 tmdbid：存量目录，保持 suspect 只报告，避免误伤。
+        normalized = [t for t in targets if "{tmdbid=" in t]
+        if normalized and self.cfg.get("suspect_auto_fix", True):
+            first = sorted(normalized)[0]
+            media_dir = "/".join(first.split("/")[:4])  # /影视库/电影/xxx {tmdbid=...}
+            # 目标规范目录已存在 → 之前整理过，这是遗留源目录，跳过（防止二次入库）
+            try:
+                siblings = self.mp.ls(src_lib)
+                if any((e.get("name") or "") == first.split("/")[3] for e in siblings):
+                    return ("ok", "目标规范目录已存在（遗留源，跳过避免重复入库）", first)
+            except Exception:
+                pass
+            return ("fix", "同库换名→规范目录未建（补齐整理，电影链路）", first)
         return ("suspect", "同库但目标换了目录名（疑似命名不规范，仅报告）", targets[0])
 
     def guard_tick(self, dry=False):
